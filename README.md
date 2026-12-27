@@ -757,8 +757,9 @@ In the directory with hplip-printer-app.c run the command line
 gcc -o hplip-printer-app hplip-printer-app.c hplip-plugin-verify.c hplip-download-policy.c $PAPPL_SRC/pappl/libpappl.a $CUPS_FILTERS_SRC/.libs/libppd.a $CUPS_FILTERS_SRC/.libs/libcupsfilters.a $PAPPL_RETROFIT_SRC/.libs/libpappl-retrofit.a -ldl -lpthread  -lppd -lcups -lavahi-common -lavahi-client -lgnutls -ljpeg -lpng16 -ltiff -lz -lm -lusb-1.0 -lpam -lqpdf -lstdc++ -I. -I$PAPPL_SRC/pappl -I$CUPS_FILTERS_SRC/ppd -I$CUPS_FILTERS_SRC/cupsfilters -I$PAPPL_RETROFIT_SRC/pappl/retrofit -L$CUPS_FILTERS_SRC/.libs/ -L$PAPPL_RETROFIT_SRC/.libs/
 ```
 
-There is also a Makefile, but this needs PAPPL, cups-filters 2.x, and
-pappl-retrofit to be installed into your system.
+There is also a Makefile, but this needs PAPPL, cups-filters 2.x,
+pappl-retrofit, and Ghostscript (`gs`, used to generate the test page) to
+be installed into your system.
 
 Run
 
