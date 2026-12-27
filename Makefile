@@ -84,6 +84,12 @@ LIBS		+=	`pkg-config --libs pappl` `cups-config --image --libs` `pkg-config --li
 # Targets...
 OBJS		=	hplip-printer-app.o hplip-plugin-verify.o hplip-download-policy.o hplip-plugin-arch.o
 TARGETS		=	hplip-printer-app
+GS		?=	gs
+# Snap and Rock builds (SNAP=1) take testpage.pdf from pappl-retrofit and do
+# not include Ghostscript in the hplip-printer-app part's build packages.
+ifndef SNAP
+TESTPAGE	=	testpage.pdf
+endif
 
 
 # General build rules...
@@ -93,12 +99,14 @@ TARGETS		=	hplip-printer-app
 
 
 # Targets...
-all:		$(TARGETS)
+.PHONY:		all clean install
+
+all:		$(TARGETS) $(TESTPAGE)
 
 clean:
-	rm -f $(TARGETS) $(OBJS)
+	rm -f $(TARGETS) $(OBJS) testpage.pdf testpage.pdf.tmp
 
-install:	$(TARGETS)
+install:	$(TARGETS) $(TESTPAGE)
 	mkdir -p $(DESTDIR)$(bindir)
 	cp $(TARGETS) $(DESTDIR)$(bindir)
 	mkdir -p $(DESTDIR)$(mandir)/man1
@@ -107,7 +115,9 @@ install:	$(TARGETS)
 	mkdir -p $(DESTDIR)$(statedir)/ppd
 	mkdir -p $(DESTDIR)$(spooldir)
 	mkdir -p $(DESTDIR)$(resourcedir)
-	cp testpage.ps $(DESTDIR)$(resourcedir)
+ifdef TESTPAGE
+	install -m 0644 $(TESTPAGE) $(DESTDIR)$(resourcedir)/$(TESTPAGE)
+endif
 	cp scripts/hplip-plugin-state.sh $(DESTDIR)$(resourcedir)
 	chmod 755 $(DESTDIR)$(resourcedir)/hplip-plugin-state.sh
 	if test "x$(cupsserverbin)" != x && [ -d $(cupsserverbin) ]; then \
@@ -130,5 +140,9 @@ install:	$(TARGETS)
 
 hplip-printer-app:	$(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+
+testpage.pdf:	testpage.ps
+	rm -f $@.tmp
+	$(GS) -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=pdfwrite -sOutputFile=$@.tmp $< && test -s $@.tmp && mv -f $@.tmp $@ || { rm -f $@.tmp; exit 1; }
 
 $(OBJS):	Makefile hplip-plugin-verify.h hplip-download-policy.h hplip-plugin-arch.h

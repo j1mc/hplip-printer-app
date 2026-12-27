@@ -50,6 +50,7 @@ check-entrypoint:
     python3 tests/test_python_install_pins.py
     python3 tests/test_publish_attestation.py
     python3 tests/test_entrypoint_common.py
+    python3 tests/test_makefile_testpage.py
     python3 tests/test-plugin-page.py
     bash tests/runtime-parent.sh
 
