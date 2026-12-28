@@ -244,6 +244,23 @@ jobs:
             printf 'Could not prove %s:%s absent: %s\n' "$image" "$probe_tag" "$probe" >&2
             exit 1
           fi
+          # GHCR can answer "manifest unknown" for a moment after a push (#246).
+          # Retry only that answer; every other error still fails at once.
+          inspect_after_push() {
+            local attempt errors
+            errors="$(mktemp)"
+            for attempt in 1 2 3 4; do
+              if skopeo inspect --authfile "$authfile" "$@" 2> "$errors"; then
+                return 0
+              fi
+              cat "$errors" >&2
+              grep -qi 'manifest unknown' "$errors" || return 1
+              if [[ "$attempt" -lt 4 ]]; then
+                sleep $((attempt * 5))
+              fi
+            done
+            return 1
+          }
           sources=()
           for arch in x86_64 aarch64; do
             platform="$([[ "$arch" == x86_64 ]] && echo amd64 || echo arm64)"
@@ -257,8 +274,8 @@ jobs:
             # Push the layout as built so layer 0 keeps the shared digest.
             skopeo copy --preserve-digests --authfile "$authfile" "oci:layout-${arch}:build" "docker://${image}@${digest}"
             source="${image}@${digest}"
-            [[ "$(skopeo inspect --no-tags --authfile "$authfile" "docker://${source}" | jq -r .Architecture)" == "$platform" ]]
-            skopeo inspect --config --authfile "$authfile" "docker://${source}" | jq -e \
+            [[ "$(inspect_after_push --no-tags "docker://${source}" | jq -r .Architecture)" == "$platform" ]]
+            inspect_after_push --config "docker://${source}" | jq -e \
               --arg version "$VERSION" --arg revision "$REVISION" --arg created "$CREATED" \
               --arg fsdk_version "$FSDK_VERSION" --arg fsdk_ref "$FSDK_REF" \
               '.config.User == "65532:65532" and
@@ -285,7 +302,7 @@ jobs:
             "${sources[@]}" > index.json
           digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
           oras manifest push --media-type application/vnd.oci.image.index.v1+json "${image}@${digest}" index.json
-          [[ "$(skopeo inspect --raw --authfile "$authfile" "docker://${image}@${digest}" | sha256sum | cut -d' ' -f1)" == "${digest#sha256:}" ]]
+          [[ "$(inspect_after_push --raw "docker://${image}@${digest}" | sha256sum | cut -d' ' -f1)" == "${digest#sha256:}" ]]
           echo "name=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Sign index and architecture manifests and attach signed SPDX SBOM
