@@ -5,6 +5,10 @@ sources:
   - kind: git_repo
     url: salsa:printing-team/hplip.v2.git
     track: debian/*
+    # Keep # source-tag immediately above ref for Renovate and registry-actions.yml.
+    # Drop patches/oci-hplip/0003-backport-3.26.6-security-fixes.patch and
+    # patches/oci-hplip/0004-backport-3.26.10-security-fixes.patch once Debian
+    # tags debian/3.26.10+dfsg0-1 or later (drop 0003 if Debian tags 3.26.6 first).
     # source-tag: debian/3.26.4+dfsg0-3
     ref: debian/3.26.4+dfsg0-3-0-gf27f786d5f1060cce7c92e42488bd5e5d00ba135
   - kind: patch_queue

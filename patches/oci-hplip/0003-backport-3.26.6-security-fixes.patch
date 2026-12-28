@@ -1,0 +1,1253 @@
+diff --git a/base/models.py b/base/models.py
+index 5bafc93..e4a277f 100644
+--- a/base/models.py
++++ b/base/models.py
+@@ -319,7 +319,18 @@ def normalizeModelName(model):
+        except UnicodeEncodeError:
+           log.error("Failed to encode model = %s  type=%s "%(model,type(model)))
+ 
+-    return utils.xstrip(model.replace(' ', '_').replace('__', '_').replace('~','').replace('/', '_'), '_')
++    # Neutralize characters that could enable path manipulation (CWE-73) if this
++    # value is later used to construct a filename (e.g. cups.getPpdName()).
++    model = model.replace('\x00', '').replace('\\', '_')
++
++    normalized = utils.xstrip(model.replace(' ', '_').replace('__', '_').replace('~','').replace('/', '_'), '_')
++
++    # Iteratively collapse any remaining '..' so no traversal token survives,
++    # even though '/' removal above already prevents directory escape.
++    while '..' in normalized:
++        normalized = normalized.replace('..', '.')
++
++    return normalized
+ 
+ 
+ class ModelData:
+diff --git a/base/utils.py b/base/utils.py
+index 16d0c85..5a3bc36 100644
+--- a/base/utils.py
++++ b/base/utils.py
+@@ -2136,9 +2136,19 @@ def download_from_network(weburl, outputFile = None, useURLLIB=False):
+ 
+ 
+ class Sync_Lock:
++    # HPLIP-2026-001: use a root-owned runtime directory, not world-writable /tmp.
++    _LOCK_DIR = "/var/run/hplip"
++
+     def __init__(self, filename):
+-        self.Lock_filename = filename
+-        self.handler = open(self.Lock_filename, 'w')
++        if not os.path.isdir(self._LOCK_DIR):
++            os.makedirs(self._LOCK_DIR, 0o755)
++        safe_path = os.path.join(self._LOCK_DIR, os.path.basename(filename))
++        self.Lock_filename = safe_path
++        # O_NOFOLLOW: refuse open if path is a symlink (HPLIP-2026-001).
++        fd = os.open(safe_path,
++                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
++                     0o600)
++        self.handler = os.fdopen(fd, 'w')
+ 
+ # Wait for another process to release resource and acquires the resource.
+     def acquire(self):
+diff --git a/hpssd.py b/hpssd.py
+index 750926d..4837e62 100755
+--- a/hpssd.py
++++ b/hpssd.py
+@@ -357,24 +357,8 @@ def handle_hpdio_event(event, bytes_written):
+             send_toolbox_event(event, EVENT_DEVICE_UPDATE_REPLY)
+ 
+ def handle_plugin_install():
+-
+-    child_process=os.fork()
+-    if child_process== 0:    # child process
+-        lockObj = utils.Sync_Lock("/tmp/pluginInstall.tmp")
+-        lockObj.acquire()
+-        child_pid=os.getpid()
+-        from installer import pluginhandler
+-        pluginObj = pluginhandler.PluginHandle()
+-
+-        if pluginObj.getStatus() != PLUGIN_INSTALLED:
+-            os_utils.execute('hp-diagnose_plugin')
+-        else:
+-            log.debug("Device Plug-in was already installed. Not Invoking Plug-in installation wizard")
+-
+-        lockObj.release()
+-        os.kill(child_pid,signal.SIGKILL)
+-    else: #parent process
+-        log.debug("Started Plug-in installation wizard")
++    # Automatic D-Bus plugin installation disabled; use 'hp-plugin' command
++    log.debug("Automatic plugin installation disabled - use 'hp-plugin' command")
+     
+ 
+ def handle_printer_diagnose():
+@@ -407,7 +391,8 @@ def handle_event(event, more_args=None):
+     event.debug()
+ 
+     if event.event_code == EVENT_AUTO_CONFIGURE:
+-        handle_plugin_install()
++        # Automatic D-Bus plugin installation disabled
++        log.debug("EVENT_AUTO_CONFIGURE: Plugin installation requires 'hp-plugin' command")
+         return
+ 
+     if event.event_code == EVENT_DIAGNOSE_PRINTQUEUE:
+@@ -465,7 +450,8 @@ def handle_event(event, more_args=None):
+         send_toolbox_event(event, EVENT_HISTORY_UPDATE)
+ 
+         if event.event_code in (EVENT_PRINT_FAILED_MISSING_PLUGIN, EVENT_SCAN_FAILED_MISSING_PLUGIN,EVENT_FAX_FAILED_MISSING_PLUGIN):
+-            handle_plugin_install()
++            # Plugin installation requires manual 'hp-plugin' command
++            log.debug("Plugin error: Run 'hp-plugin' command to install")
+ 
+     # Handle fax signals
+     elif EVENT_FAX_MIN <= event.event_code <= EVENT_FAX_MAX and more_args:
+diff --git a/installer/pluginhandler.py b/installer/pluginhandler.py
+index ec55bd5..078d798 100755
+--- a/installer/pluginhandler.py
++++ b/installer/pluginhandler.py
+@@ -96,6 +96,25 @@ class PluginHandle(object):
+             SANELIBDIR = '/usr/lib/sane'
+             LIBDIR = '/usr/lib'
+ 
++        # Read allowed plugin directories from configuration (hplip.conf).
++        # Config values are colon-separated directory paths. If not configured,
++        # fall back to sensible defaults for common Linux distributions.
++        lib_dirs_str = sys_conf.get('plugin', 'allowed_lib_dirs',
++            '/usr/lib:/usr/lib64:/usr/local/lib:/usr/local/lib64:'
++            '/usr/lib/x86_64-linux-gnu:/usr/lib/i386-linux-gnu:'
++            '/usr/lib/aarch64-linux-gnu:/usr/lib/arm-linux-gnueabihf')
++        sane_dirs_str = sys_conf.get('plugin', 'allowed_sane_dirs',
++            '/usr/lib/sane:/usr/lib64/sane:/usr/local/lib/sane:/usr/local/lib64/sane:'
++            '/usr/lib/x86_64-linux-gnu/sane:/usr/lib/i386-linux-gnu/sane:'
++            '/usr/lib/aarch64-linux-gnu/sane:/usr/lib/arm-linux-gnueabihf/sane')
++
++        # Parse colon-separated config values into lists, filter out empty strings
++        lib_dirs = [d for d in lib_dirs_str.split(':') if d]
++        sane_dirs = [d for d in sane_dirs_str.split(':') if d]
++
++        allowed_dirs = tuple(os.path.realpath(d) for d in (
++            HOMEDIR, PPDDIR, DRVDIR, DOCDIR, CUPSBACKENDDIR,
++            CUPSFILTERDIR, RULESDIR, BIN) + tuple(lib_dirs) + tuple(sane_dirs) if d)
+         copies = []
+ 
+         for PRODUCT in products:
+@@ -124,8 +143,19 @@ class PluginHandle(object):
+                 src = os.path.basename(utils.cat(src))
+                 trg = utils.cat(trg)
+ 
++                real_trg = os.path.realpath(trg)
++                if not any(real_trg == d or real_trg.startswith(d + os.sep) for d in allowed_dirs):
++                    log.error("Destination path '%s' is outside allowed plugin directories. Aborting." % trg)
++                    os.chdir(cwd)
++                    return []
++
+                 if link:
+                     link = utils.cat(link)
++                    real_link = os.path.realpath(link)
++                    if not any(real_link == d or real_link.startswith(d + os.sep) for d in allowed_dirs):
++                        log.error("Symlink path '%s' is outside allowed plugin directories. Aborting." % link)
++                        os.chdir(cwd)
++                        return []
+ 
+                 copies.append((src, trg, link))
+ 
+@@ -365,8 +395,9 @@ class PluginHandle(object):
+ 
+     def copyFiles(self, src_dir):
+ 
++        # Security: Destination paths are validated by __getPluginFilesList() against
++        # a whitelist of allowed directories (HOMEDIR, PPDDIR, DRVDIR, etc.).
+         copies = self.__getPluginFilesList(src_dir)
+-        os.umask(0)
+ 
+         for src, trg, link in copies:
+ 
+diff --git a/io/hpmud/dot4.c b/io/hpmud/dot4.c
+index d346bc9..43c078d 100644
+--- a/io/hpmud/dot4.c
++++ b/io/hpmud/dot4.c
+@@ -47,7 +47,7 @@ static int Dot4ForwardReply(mud_channel *pc, int fd, unsigned char *buf, int siz
+ static int Dot4ExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+ {
+    mud_device *pd = &msp->device[pc->dindex];
+-   mud_channel *out_of_bound_channel;
++   mud_channel *pc_chan;
+    DOT4Cmd *pCmd;
+    DOT4Reply *pReply;
+    DOT4Credit *pCredit;
+@@ -67,25 +67,31 @@ static int Dot4ExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+       if (pCmd->h.psid == pCmd->h.ssid)
+       {
+          /* Got a valid data packet handle it. This can happen when channel_read timeouts and p2hcredit=1. */
+-         out_of_bound_channel = &pd->channel[pCmd->h.psid];
++         /* HPLIP-2026-009: bounds-check psid before use as channel index. */
++         if (pCmd->h.psid >= HPMUD_CHANNEL_MAX)
++         {
++            BUG("invalid psid=%d in data packet, max=%d\n", pCmd->h.psid, HPMUD_CHANNEL_MAX);
++            return 0;
++         }
++         pc_chan = &pd->channel[pCmd->h.psid];
+ 
+-         if (out_of_bound_channel->ta.p2hcredit <= 0)
++         if (pc_chan->ta.p2hcredit <= 0)
+          {
+-            BUG("invalid data packet credit=%d\n", out_of_bound_channel->ta.p2hcredit);
++            BUG("invalid data packet credit=%d\n", pc_chan->ta.p2hcredit);
+             return 0;
+          }
+ 
+          size = ntohs(pCmd->h.length) - sizeof(DOT4Header);
+-         if (size > (HPMUD_BUFFER_SIZE - out_of_bound_channel->rcnt))
++         if (size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+          {
+             BUG("invalid data packet size=%d\n", size);
+             return 0;
+          }
+-         memcpy(&out_of_bound_channel->rbuf[out_of_bound_channel->rcnt], buf+sizeof(MLCHeader), size);
+-         out_of_bound_channel->rcnt += size;
++         memcpy(&pc_chan->rbuf[pc_chan->rcnt], buf+sizeof(MLCHeader), size);
++         pc_chan->rcnt += size;
+          if (pCmd->h.credit)
+-            out_of_bound_channel->ta.h2pcredit += pCmd->h.credit;  /* note, piggy back credit is 1 byte wide */ 
+-         out_of_bound_channel->ta.p2hcredit--; /* one data packet was read, decrement credit count */
++            pc_chan->ta.h2pcredit += pCmd->h.credit;  /* note, piggy back credit is 1 byte wide */ 
++         pc_chan->ta.p2hcredit--; /* one data packet was read, decrement credit count */
+       }
+       else
+       {
+@@ -102,16 +108,22 @@ static int Dot4ExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+    {
+       case DOT4_CREDIT:
+          pCredit = (DOT4Credit *)buf;
+-         out_of_bound_channel = &pd->channel[pCredit->psocket];
+-         out_of_bound_channel->ta.h2pcredit += ntohs(pCredit->credit);
++         /* HPLIP-2026-009: bounds-check psocket before use as channel index. */
++         if (pCredit->psocket >= HPMUD_CHANNEL_MAX)
++         {
++            BUG("invalid psocket=%d in DOT4_CREDIT, max=%d\n", pCredit->psocket, HPMUD_CHANNEL_MAX);
++            break;
++         }
++         pc_chan = &pd->channel[pCredit->psocket];
++         pc_chan->ta.h2pcredit += ntohs(pCredit->credit);
+          pCreditReply = (DOT4CreditReply *)buf;
+          pCreditReply->h.length = htons(sizeof(DOT4CreditReply));
+          pCreditReply->h.credit = 1;       /* transaction credit for next command */
+          pCreditReply->h.control = 0;
+          pCreditReply->cmd |= 0x80;
+          pCreditReply->result = 0;
+-         pCreditReply->psocket = out_of_bound_channel->sockid;
+-         pCreditReply->ssocket = out_of_bound_channel->sockid;
++         pCreditReply->psocket = pc_chan->sockid;
++         pCreditReply->ssocket = pc_chan->sockid;
+          Dot4ForwardReply(pc, fd, (unsigned char *)pCreditReply, sizeof(DOT4CreditReply)); 
+          break;
+       case DOT4_CREDIT_REQUEST:
+@@ -426,6 +438,12 @@ int __attribute__ ((visibility ("hidden"))) Dot4ForwardData(mud_channel *pc, int
+    DOT4Header h;
+ 
+    memset(&h, 0, sizeof(h));
++   if (size < 0 || size > (int)(0xFFFF - sizeof(DOT4Header)))
++   {
++      BUG("Dot4ForwardData: packet size %d exceeds DOT4 limit\n", size);
++      stat = 1;
++      goto bugout;
++   }
+    n = sizeof(DOT4Header) + size;
+    h.length = htons(n);
+    h.psid = pc->sockid;
+@@ -453,7 +471,7 @@ bugout:
+ int __attribute__ ((visibility ("hidden"))) Dot4ReverseData(mud_channel *pc, int fd, void *buf, int length, int usec_timeout)
+ {
+    mud_device *pd = &msp->device[pc->dindex];
+-   mud_channel *out_of_bound_channel;
++   mud_channel *pc_chan;
+    int len, size, total;
+    DOT4Header *pPk;
+ 
+@@ -515,23 +533,29 @@ int __attribute__ ((visibility ("hidden"))) Dot4ReverseData(mud_channel *pc, int
+          else if (pPk->psid == pPk->ssid)
+          {
+             /* Got a valid data packet for another channel handle it. This can happen when ReadData timeouts and p2hcredit=1. */
+-            out_of_bound_channel = &pd->channel[pPk->psid];
++            /* HPLIP-2026-009: bounds-check psid before use as channel index. */
++            if (pPk->psid >= HPMUD_CHANNEL_MAX)
++            {
++               BUG("invalid psid=%d in cross-channel data, max=%d\n", pPk->psid, HPMUD_CHANNEL_MAX);
++               goto bugout;
++            }
++            pc_chan = &pd->channel[pPk->psid];
+             unsigned char *pBuf;
+ 
+-            if (out_of_bound_channel->ta.p2hcredit <= 0)
++            if (pc_chan->ta.p2hcredit <= 0)
+             {
+-               BUG("invalid data packet credit=%d\n", out_of_bound_channel->ta.p2hcredit);
++               BUG("invalid data packet credit=%d\n", pc_chan->ta.p2hcredit);
+                goto bugout;
+             }
+ 
+-            if (size > (HPMUD_BUFFER_SIZE - out_of_bound_channel->rcnt))
++            if (size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+             {
+                BUG("invalid data packet size=%d\n", size);
+                goto bugout;
+             }
+             
+             total = 0;
+-            pBuf = &out_of_bound_channel->rbuf[out_of_bound_channel->rcnt];
++            pBuf = &pc_chan->rbuf[pc_chan->rcnt];
+             while (size > 0)
+             {
+                if ((len = (pd->vf.read)(fd, pBuf+total, size, HPMUD_EXCEPTION_TIMEOUT)) < 0)
+@@ -543,10 +567,10 @@ int __attribute__ ((visibility ("hidden"))) Dot4ReverseData(mud_channel *pc, int
+                total+=len;
+             }
+ 
+-            out_of_bound_channel->rcnt += total;
++            pc_chan->rcnt += total;
+             if (pPk->credit)
+-               out_of_bound_channel->ta.h2pcredit += pPk->credit;  /* note, piggy back credit is 1 byte wide */ 
+-            out_of_bound_channel->ta.p2hcredit--; /* one data packet was read, decrement credit count */
++               pc_chan->ta.h2pcredit += pPk->credit;  /* note, piggy back credit is 1 byte wide */ 
++            pc_chan->ta.p2hcredit--; /* one data packet was read, decrement credit count */
+             continue;   /* try again for data packet */
+          }
+          else
+diff --git a/io/hpmud/hpmud.c b/io/hpmud/hpmud.c
+index 7a9b92b..c572be3 100644
+--- a/io/hpmud/hpmud.c
++++ b/io/hpmud/hpmud.c
+@@ -351,7 +351,8 @@ static int new_device(const char *uri, enum HPMUD_IO_MODE mode, int *result)
+    msp->device[i].index = index;
+    msp->device[i].channel_cnt = 0;
+    msp->device[i].open_fd = -1;
+-   strcpy(msp->device[i].uri, uri);
++   strncpy(msp->device[i].uri, uri, HPMUD_LINE_SIZE - 1);
++   msp->device[i].uri[HPMUD_LINE_SIZE - 1] = '\0';
+ 
+ bugout:
+    pthread_mutex_unlock(&msp->mutex);
+diff --git a/io/hpmud/jd.c b/io/hpmud/jd.c
+index f86f96a..75461ff 100644
+--- a/io/hpmud/jd.c
++++ b/io/hpmud/jd.c
+@@ -127,7 +127,8 @@ static int new_channel(mud_device *pd, int index, const char *sn)
+    pd->channel[index].dindex = pd->index;
+    pd->channel[index].fd = 0;
+    pd->channel[index].socket = -1;
+-   strcpy(pd->channel[index].sn, sn);
++   strncpy(pd->channel[index].sn, sn, HPMUD_LINE_SIZE - 1);
++   pd->channel[index].sn[HPMUD_LINE_SIZE - 1] = '\0';
+    pd->channel_cnt++;
+ 
+    stat = 0;
+diff --git a/io/hpmud/mlc.c b/io/hpmud/mlc.c
+index b256045..f4b21bd 100644
+--- a/io/hpmud/mlc.c
++++ b/io/hpmud/mlc.c
+@@ -66,7 +66,7 @@ static int MlcForwardReply(mud_channel *pc, int fd, unsigned char *buf, int size
+ static int MlcExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+ {
+    mud_device *pd = &msp->device[pc->dindex];
+-   mud_channel *out_of_bound_channel;
++   mud_channel *pc_chan;
+    MLCCmd *pCmd;
+    MLCReply *pReply;
+    MLCCredit *pCredit;
+@@ -85,25 +85,31 @@ static int MlcExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+       if (pCmd->h.hsid == pCmd->h.psid)
+       {
+          /* Got a valid data packet handle it. This can happen when channel_read timeouts and p2hcredit=1. */
+-         out_of_bound_channel = &pd->channel[pCmd->h.hsid];
++         /* HPLIP-2026-009: bounds-check hsid before use as channel index. */
++         if (pCmd->h.hsid >= HPMUD_CHANNEL_MAX)
++         {
++            BUG("invalid hsid=%d in data packet, max=%d\n", pCmd->h.hsid, HPMUD_CHANNEL_MAX);
++            return 0;
++         }
++         pc_chan = &pd->channel[pCmd->h.hsid];
+ 
+-         if (out_of_bound_channel->ta.p2hcredit <= 0)
++         if (pc_chan->ta.p2hcredit <= 0)
+          {
+-            BUG("invalid data packet credit=%d\n", out_of_bound_channel->ta.p2hcredit);
++            BUG("invalid data packet credit=%d\n", pc_chan->ta.p2hcredit);
+             return 0;
+          }
+ 
+          size = ntohs(pCmd->h.length) - sizeof(MLCHeader);
+-         if (size > (HPMUD_BUFFER_SIZE - out_of_bound_channel->rcnt))
++         if (size < 0 || size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+          {
+             BUG("invalid data packet size=%d\n", size);
+             return 0;
+          }
+-         memcpy(&out_of_bound_channel->rbuf[out_of_bound_channel->rcnt], buf+sizeof(MLCHeader), size);
+-         out_of_bound_channel->rcnt += size;
++         memcpy(&pc_chan->rbuf[pc_chan->rcnt], buf+sizeof(MLCHeader), size);
++         pc_chan->rcnt += size;
+          if (pCmd->h.credit)
+-            out_of_bound_channel->ta.h2pcredit += pCmd->h.credit;  /* note, piggy back credit is 1 byte wide */ 
+-         out_of_bound_channel->ta.p2hcredit--; /* one data packet was read, decrement credit count */
++            pc_chan->ta.h2pcredit += pCmd->h.credit;  /* note, piggy back credit is 1 byte wide */ 
++         pc_chan->ta.p2hcredit--; /* one data packet was read, decrement credit count */
+       }
+       else
+       {
+@@ -120,8 +126,14 @@ static int MlcExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+    {
+       case MLC_CREDIT:
+          pCredit = (MLCCredit *)buf;
+-         out_of_bound_channel = &pd->channel[pCredit->hsocket];
+-         out_of_bound_channel->ta.h2pcredit += ntohs(pCredit->credit);
++         /* HPLIP-2026-009: bounds-check hsocket before use as channel index. */
++         if (pCredit->hsocket >= HPMUD_CHANNEL_MAX)
++         {
++            BUG("invalid hsocket=%d in MLC_CREDIT, max=%d\n", pCredit->hsocket, HPMUD_CHANNEL_MAX);
++            break;
++         }
++         pc_chan = &pd->channel[pCredit->hsocket];
++         pc_chan->ta.h2pcredit += ntohs(pCredit->credit);
+          pCreditReply = (MLCCreditReply *)buf;
+          pCreditReply->h.length = htons(sizeof(MLCCreditReply));
+          pCreditReply->cmd |= 0x80;
+@@ -453,6 +465,12 @@ int __attribute__ ((visibility ("hidden"))) MlcForwardData(mud_channel *pc, int
+    MLCHeader h;
+ 
+    memset(&h, 0, sizeof(h));
++   if (size < 0 || size > (int)(0xFFFF - sizeof(MLCHeader)))
++   {
++      BUG("MlcForwardData: packet size %d exceeds MLC limit\n", size);
++      stat = 1;
++      goto bugout;
++   }
+    n = sizeof(MLCHeader) + size;
+    h.length = htons(n);
+    h.hsid = pc->sockid;
+@@ -480,7 +498,7 @@ bugout:
+ int __attribute__ ((visibility ("hidden"))) MlcReverseData(mud_channel *pc, int fd, void *buf, int length, int usec_timeout)
+ {
+    mud_device *pd = &msp->device[pc->dindex];
+-   mud_channel *out_of_bound_channel;
++   mud_channel *pc_chan;
+    int len, size, total;
+    MLCHeader *pPk;
+ 
+@@ -542,23 +560,29 @@ int __attribute__ ((visibility ("hidden"))) MlcReverseData(mud_channel *pc, int
+          else if (pPk->hsid == pPk->psid)
+          {
+             /* Got a valid data packet for another channel handle it. This can happen when ReadData timeouts and p2hcredit=1. */
+-            out_of_bound_channel = &pd->channel[pPk->hsid];
++            /* HPLIP-2026-009: bounds-check hsid before use as channel index. */
++            if (pPk->hsid >= HPMUD_CHANNEL_MAX)
++            {
++               BUG("invalid hsid=%d in cross-channel data, max=%d\n", pPk->hsid, HPMUD_CHANNEL_MAX);
++               goto bugout;
++            }
++            pc_chan = &pd->channel[pPk->hsid];
+             unsigned char *pBuf;
+ 
+-            if (out_of_bound_channel->ta.p2hcredit <= 0)
++            if (pc_chan->ta.p2hcredit <= 0)
+             {
+-               BUG("invalid data packet credit=%d\n", out_of_bound_channel->ta.p2hcredit);
++               BUG("invalid data packet credit=%d\n", pc_chan->ta.p2hcredit);
+                goto bugout;
+             }
+ 
+-            if (size > (HPMUD_BUFFER_SIZE - out_of_bound_channel->rcnt))
++            if (size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+             {
+                BUG("invalid data packet size=%d\n", size);
+                goto bugout;
+             }
+             
+             total = 0;
+-            pBuf = &out_of_bound_channel->rbuf[out_of_bound_channel->rcnt];
++            pBuf = &pc_chan->rbuf[pc_chan->rcnt];
+             while (size > 0)
+             {
+                if ((len = (pd->vf.read)(fd, pBuf+total, size, HPMUD_EXCEPTION_TIMEOUT)) < 0)
+@@ -570,10 +594,10 @@ int __attribute__ ((visibility ("hidden"))) MlcReverseData(mud_channel *pc, int
+                total+=len;
+             }
+ 
+-            out_of_bound_channel->rcnt += total;
++            pc_chan->rcnt += total;
+             if (pPk->credit)
+-               out_of_bound_channel->ta.h2pcredit += pPk->credit;  /* note, piggy back credit is 1 byte wide */ 
+-            out_of_bound_channel->ta.p2hcredit--; /* one data packet was read, decrement credit count */
++               pc_chan->ta.h2pcredit += pPk->credit;  /* note, piggy back credit is 1 byte wide */ 
++            pc_chan->ta.p2hcredit--; /* one data packet was read, decrement credit count */
+             continue;   /* try again for data packet */
+          }
+          else
+diff --git a/io/hpmud/model.c b/io/hpmud/model.c
+index a917d69..9eb264c 100644
+--- a/io/hpmud/model.c
++++ b/io/hpmud/model.c
+@@ -385,7 +385,8 @@ static int ParseInc(char *incFile)
+    {
+       if (rcbuf[0] == '[')
+       {
+-         strncpy(section, rcbuf+1, sizeof(section)); /* found new section */
++         strncpy(section, rcbuf+1, sizeof(section)-1); /* found new section */
++         section[sizeof(section)-1] = '\0';
+          n = strlen(section);
+          section[n-2]=0; /* remove ']' and CR */
+          RegisterLabel(fp, incFile, section);
+@@ -419,7 +420,8 @@ static int ParseFile(char *datFile, char *model, char *attr, int attrSize, int *
+    {
+       if (rcbuf[0] == '[')
+       {
+-         strncpy(section, rcbuf+1, sizeof(section)); /* found new section */
++         strncpy(section, rcbuf+1, sizeof(section)-1); /* found new section */
++         section[sizeof(section)-1] = '\0';
+          n = strlen(section);
+          section[n-2]=0; /* remove ']' and CR */
+          if (strcasecmp(model, section) == 0)
+diff --git a/io/hpmud/musb.c b/io/hpmud/musb.c
+index 6894d4e..9cbf1a2 100644
+--- a/io/hpmud/musb.c
++++ b/io/hpmud/musb.c
+@@ -1489,7 +1489,7 @@ enum HPMUD_RESULT __attribute__ ((visibility ("hidden"))) musb_raw_channel_read(
+     if (sec_timeout==0)
+         usec = 1000;       /* minmum timeout is 1ms for libusb 0.1.12, hangs forever with zero */
+     else
+-        usec = sec_timeout*1000000;
++        usec = (sec_timeout > (INT_MAX / 1000000) ? (INT_MAX / 1000000) : sec_timeout) * 1000000;
+ 
+     len = (msp->device[pc->dindex].vf.read)(pc->fd, buf, length, usec);
+     if (len < 0)
+diff --git a/io/hpmud/pml.c b/io/hpmud/pml.c
+index 98e7055..74f04a9 100644
+--- a/io/hpmud/pml.c
++++ b/io/hpmud/pml.c
+@@ -365,7 +365,12 @@ enum HPMUD_RESULT hpmud_set_pml(HPMUD_DEVICE device, HPMUD_CHANNEL channel, cons
+       *p = type;
+       *p |= data_size >> 8;                   /* assume data length is 10 bits */
+       *(p+1) = data_size & 0xff;    
+-      p += 2; 
++      p += 2;
++      if (data_size < 0 || (p + data_size) > (message + HPMUD_BUFFER_SIZE))
++      {
++         BUG("SetPml data_size %d exceeds message buffer\n", data_size);
++         goto bugout;
++      }
+       memcpy(p, data, data_size);
+ 
+       result = hpmud_write_channel(device, channel, message, dLen+data_size+3+2, HPMUD_EXCEPTION_SEC_TIMEOUT, &len);  
+diff --git a/prnt/hpcups/HPCupsFilter.cpp b/prnt/hpcups/HPCupsFilter.cpp
+index 497f4c1..fff466c 100644
+--- a/prnt/hpcups/HPCupsFilter.cpp
++++ b/prnt/hpcups/HPCupsFilter.cpp
+@@ -40,6 +40,7 @@
+ #include <sys/wait.h>
+ #include <sys/utsname.h>
+ #include <time.h>
++#include <ctype.h>
+ #include "utils.h"
+ 
+ #define HP_FILE_VERSION_STR    "03.09.08.0"
+@@ -203,7 +204,7 @@ void HPCupsFilter::WriteKBMPRaster (FILE *fp, BYTE *pbyk, int width)
+     fwrite (black_raster, 1, adj_k_width, fp);
+ }
+ 
+-HPCupsFilter::HPCupsFilter() : m_pPrinterBuffer(NULL), m_PrinterBufferSize(0)
++HPCupsFilter::HPCupsFilter() : m_pPrinterBuffer(NULL), m_uPrinterBufferSize(0)
+ {
+     setbuf (stderr, NULL);
+ 
+@@ -230,8 +231,8 @@ void HPCupsFilter::cleanup()
+     if (m_pPrinterBuffer) {
+         delete [] m_pPrinterBuffer;
+         m_pPrinterBuffer = NULL;
+-        m_PrinterBufferSize = 0;
+     }
++    m_uPrinterBufferSize = 0;
+ 
+     if(m_ppd){
+        ppdClose(m_ppd);
+@@ -244,6 +245,23 @@ void HPCupsFilter::cleanup()
+     }
+ }
+ 
++/* size_t arithmetic prevents cupsWidth*4 wrapping in unsigned int;
++ * cupsBytesPerLine may exceed cupsWidth*4+32 for wide-format colour (PSR-2026-0193). */
++void HPCupsFilter::allocPrinterBuffer(cups_page_header2_t *cups_header)
++{
++    size_t needed = (size_t)cups_header->cupsWidth * 4 + 32;
++    if ((size_t)cups_header->cupsBytesPerLine > needed)
++        needed = (size_t)cups_header->cupsBytesPerLine;
++    if (m_pPrinterBuffer != NULL && needed <= m_uPrinterBufferSize)
++        return;
++    delete [] m_pPrinterBuffer;
++    m_pPrinterBuffer = new BYTE[needed];
++    m_uPrinterBufferSize = needed;
++    if (m_iLogLevel & BASIC_LOG)
++        dbglog("DEBUG: allocPrinterBuffer %zu bytes (cupsWidth=%u cupsBytesPerLine=%u)\n",
++               needed, cups_header->cupsWidth, cups_header->cupsBytesPerLine);
++}
++
+ void HPCupsFilter::CancelJob()
+ {
+     m_Job.CancelJob();
+@@ -467,16 +485,23 @@ DRIVER_ERROR HPCupsFilter::startPage (cups_page_header2_t *cups_header)
+         i--;
+     }
+     snprintf(m_JA.driver_name, sizeof(m_JA.driver_name), "%s; %s", &m_argv[0][i+1], HP_FILE_VERSION_STR);
+-    char    *ptr = getenv("DEVICE_URI");
++    const char *ptr = getenv("DEVICE_URI");
+     i = 0;
+     if (ptr) {
+-        while (*ptr) {
+-            if (*ptr == '%') {
+-                ptr += 3;
++        const int max = (int)sizeof(m_JA.printer_name) - 1;
++        while (*ptr && i < max) {
++            if (ptr[0] == '%' && isxdigit((unsigned char)ptr[1]) &&
++                isxdigit((unsigned char)ptr[2])) {
+                 m_JA.printer_name[i++] = ' ';
++                ptr += 3;
++            } else {
++                m_JA.printer_name[i++] = *ptr++;
+             }
+-            m_JA.printer_name[i++] = *ptr++;
+         }
++        m_JA.printer_name[i] = '\0';
++        if (m_iLogLevel & BASIC_LOG)
++            dbglog("DEBUG: DEVICE_URI copied %d chars into printer_name (uri_len=%zu)\n",
++                   i, strlen(getenv("DEVICE_URI")));
+     }
+ 
+     string strPrinterURI="" , strPrinterName= "";
+@@ -487,7 +512,11 @@ DRIVER_ERROR HPCupsFilter::startPage (cups_page_header2_t *cups_header)
+ 
+     ptr = strstr(m_argv[5], "job-uuid");
+     if (ptr) {
+-        strncpy(m_JA.uuid, ptr + strlen("job-uuid=urn:uuid:"), sizeof(m_JA.uuid)-1);
++        const char *uuid_prefix = "job-uuid=urn:uuid:";
++        if (strncmp(ptr, uuid_prefix, strlen(uuid_prefix)) == 0)
++            strncpy(m_JA.uuid, ptr + strlen(uuid_prefix), sizeof(m_JA.uuid) - 1);
++        else if (m_iLogLevel & BASIC_LOG)
++            dbglog("DEBUG: job-uuid found but prefix mismatch — uuid not copied\n");
+     }
+ 
+     for (i = 0; i < 16; i++)
+@@ -696,13 +725,7 @@ int HPCupsFilter::processRasterData(cups_raster_t *cups_raster)
+        #endif
+         current_page_number++;
+ 
+-        if (m_PrinterBufferSize < (cups_header.cupsWidth * 4 + 32)) {
+-            m_PrinterBufferSize = cups_header.cupsWidth * 4 + 32;
+-            if (m_pPrinterBuffer) {
+-                delete [] m_pPrinterBuffer;
+-            }
+-            m_pPrinterBuffer = new BYTE[m_PrinterBufferSize];
+-        }
++        allocPrinterBuffer(&cups_header);
+ 
+         if (current_page_number == 1) {
+ 
+diff --git a/prnt/hpcups/HPCupsFilter.h b/prnt/hpcups/HPCupsFilter.h
+index f5f0706..688fd68 100644
+--- a/prnt/hpcups/HPCupsFilter.h
++++ b/prnt/hpcups/HPCupsFilter.h
+@@ -88,8 +88,8 @@ public:
+ 
+ private:
+ 
+-    BYTE            *m_pPrinterBuffer;        
+-    int              m_PrinterBufferSize;
++    BYTE            *m_pPrinterBuffer;
++    size_t           m_uPrinterBufferSize;
+     Job            m_Job;
+     SystemServices         *m_pSys;
+     int             child_pid;
+@@ -101,6 +101,7 @@ private:
+ private:
+     void            closeFilter();
+     void            cleanup();
++    void            allocPrinterBuffer(cups_page_header2_t *header);
+     //void            getLogLevel();
+     DRIVER_ERROR    startPage (cups_page_header2_t *header);
+     int             processRasterData(cups_raster_t *cups_raster);
+diff --git a/prnt/hpcups/Halftoner.cpp b/prnt/hpcups/Halftoner.cpp
+index cb4f593..22c5cdf 100644
+--- a/prnt/hpcups/Halftoner.cpp
++++ b/prnt/hpcups/Halftoner.cpp
+@@ -62,6 +62,7 @@
+ #include "CommonDefinitions.h"
+ #include "Processor.h"
+ #include "Halftoner.h"
++#include "../../common/utils.h"
+ 
+ Halftoner::Halftoner
+ (
+@@ -118,7 +119,13 @@ Halftoner::Halftoner
+         ColorDepth[i]= pPM->ColorDepth[i];
+         NumRows[i]=iNumRows[i];
+ 
+-        OutputWidth[i] = AdjustedInputWidth * NumRows[i] * ResBoost;
++        // guard against overflow before assigning to unsigned int
++        size_t ow;
++        if (!safe_mul_size_t(AdjustedInputWidth, NumRows[i], &ow) ||
++            !safe_mul_size_t(ow, (size_t)(unsigned int)ResBoost, &ow) ||
++            ow > UINT_MAX)
++            goto MemoryError;
++        OutputWidth[i] = (unsigned int)ow;
+     }
+     for (;i < (unsigned)MAXCOLORPLANES; i++)
+     {
+diff --git a/prnt/hpcups/ModeDeltaPlus.cpp b/prnt/hpcups/ModeDeltaPlus.cpp
+index 4552f4a..466bc90 100644
+--- a/prnt/hpcups/ModeDeltaPlus.cpp
++++ b/prnt/hpcups/ModeDeltaPlus.cpp
+@@ -29,6 +29,7 @@
+ \*****************************************************************************/
+ 
+ #include "ModeDeltaPlus.h"
++#include <climits>
+ 
+ ModeDeltaPlus::ModeDeltaPlus 
+ (    
+@@ -40,7 +41,11 @@ ModeDeltaPlus::ModeDeltaPlus
+     m_bLastBand(false)
+ {
+     inputsize = PlaneSize;
+-    inputsize = ((inputsize + 7) / 8) * 8;
++    // guard against wrap on the +7 rounding step before Init() allocates from inputsize
++    if (inputsize <= UINT_MAX - 7)
++        inputsize = ((inputsize + 7) / 8) * 8;
++    else
++        inputsize = 0;
+     m_lCurrCDRasterRow  = 0;
+     m_lPrinterRasterRow = 0;
+     iRastersReady = 0;
+diff --git a/prnt/hpcups/genPCLm.cpp b/prnt/hpcups/genPCLm.cpp
+index f81b552..07abea1 100644
+--- a/prnt/hpcups/genPCLm.cpp
++++ b/prnt/hpcups/genPCLm.cpp
+@@ -1926,7 +1926,10 @@ int  PCLmGenerator::Encapsulate(void *pInBuffer, int inBufferSize, int thisHeigh
+ 	int whiteStripLen=0;
+ 	if(!safe_mul_int_positive(thisHeight, currSourceWidth, &whiteStripLen) ||
+ 	   !safe_mul_int_positive(whiteStripLen, srcNumComponents, &whiteStripLen))
++	{
++		free(newStripPtr);
+ 		return(errorOutAndCleanUp());
++	}
+ 	bool whiteStrip=isWhiteStrip(pInBuffer, whiteStripLen);
+ 	if(DebugIt2)
+ 	{
+@@ -1948,11 +1951,17 @@ int  PCLmGenerator::Encapsulate(void *pInBuffer, int inBufferSize, int thisHeigh
+ 			ubyte whitePt=0xff;
+ 			size_t tmpStripSize=0;
+ 			if(!safe_mul_size_t((size_t)scanlineWidth, (size_t)topMarginInPix, &tmpStripSize))
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 
+ 			ubyte *tmpStrip=(ubyte*)malloc(tmpStripSize);
+ 			if(!tmpStrip)
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 			memset(tmpStrip,whitePt,tmpStripSize);
+ 
+ 
+@@ -2020,7 +2029,10 @@ int  PCLmGenerator::Encapsulate(void *pInBuffer, int inBufferSize, int thisHeigh
+ 	{
+ 		int sourceLen=0;
+ 		if(!safe_mul_int_positive(numLinesThisCall, scanlineWidth, &sourceLen))
++		{
++			free(newStripPtr);
+ 			return(errorOutAndCleanUp());
++		}
+ 		uint32 len=(uint32)sourceLen;
+ 		uLongf destSize=len;
+ 
+@@ -2029,12 +2041,18 @@ int  PCLmGenerator::Encapsulate(void *pInBuffer, int inBufferSize, int thisHeigh
+ 			ubyte whitePt=0xff;
+ 			size_t tmpStripSize=0;
+ 			if(!safe_mul_size_t((size_t)scanlineWidth, (size_t)topMarginInPix, &tmpStripSize))
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 
+ 			// We need to inject a blank image-strip with a height==topMarginInPix
+ 			ubyte *tmpStrip=(ubyte*)malloc(tmpStripSize);
+ 			if(!tmpStrip)
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 			uLongf tmpDestSize=destSize;
+ 			memset(tmpStrip,whitePt,tmpStripSize);
+ 
+@@ -2083,20 +2101,29 @@ int  PCLmGenerator::Encapsulate(void *pInBuffer, int inBufferSize, int thisHeigh
+ 	{
+ 		int sourceLen=0;
+ 		if(!safe_mul_int_positive(numLinesThisCall, scanlineWidth, &sourceLen))
++		{
++			free(newStripPtr);
+ 			return(errorOutAndCleanUp());
++		}
+ 
+ 		if(firstStrip && topMarginInPix)
+ 		{
+ 			ubyte whitePt=0xff;
+ 			size_t tmpStripSize=0;
+ 			if(!safe_mul_size_t((size_t)scanlineWidth, (size_t)topMarginInPix, &tmpStripSize))
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 
+ 			// We need to inject a blank image-strip with a height==topMarginInPix
+ 
+ 			ubyte *tmpStrip=(ubyte*)malloc(tmpStripSize);
+ 			if(!tmpStrip)
++			{
++				free(newStripPtr);
+ 				return(errorOutAndCleanUp());
++			}
+ 			memset(tmpStrip,whitePt,tmpStripSize);
+ 
+ 			for(sint32 stripCntr=0; stripCntr<numFullInjectedStrips;stripCntr++)
+diff --git a/prnt/hpps/hppsfilter.c b/prnt/hpps/hppsfilter.c
+index 876135b..23e931e 100644
+--- a/prnt/hpps/hppsfilter.c
++++ b/prnt/hpps/hppsfilter.c
+@@ -215,14 +215,15 @@ static char * GetPPDValues()
+         fseek(file_pointer, 0L, SEEK_END );
+         count = ftell(file_pointer);
+         fseek(file_pointer, 0L, SEEK_SET );
+-        /* Alloacting memory for PPD content    */
+-        bytes = (char *)malloc(count);
++        /* Alloacting memory for PPD content + NUL terminator */
++        bytes = (char *)malloc(count + 1);
+         if(!bytes)
+            fprintf(stderr, "HP PS filter func = GetPPDValues : GET PPD VALUES FAILED - 2\n");
+         else
+         {
+-          memset(bytes, 0, count);
++          memset(bytes, 0, count + 1);
+           fread(bytes, count, 1, file_pointer);
++          bytes[count] = '\0';
+           /* Checking HPDigit in PPD           */
+           if((strstr(bytes, "HPDigit")) != NULL)
+              ppd_values[0] = 1;
+@@ -269,7 +270,8 @@ static char * GetPPDValues()
+                if(newstring[i]=='\n')
+                   break;
+             }
+-            strncpy(finalstr,&newstring[1],i-1);
++            strncpy(finalstr, &newstring[1], sizeof(finalstr) - 1);
++            finalstr[sizeof(finalstr) - 1] = '\0';
+             ppd_values[12] = 1;
+           }
+           ppd_values[14] = '\0';
+@@ -300,7 +302,7 @@ static signed char RemoveCharacters(char input_slot[])
+ 
+     if((strlen(input_slot)) > 0)
+     {
+-        while(input_slot[len] != '\0')
++        while(input_slot[len] != '\0' && temp_len < sizeof(temp_input_slot) - 1)
+         {
+             if (input_slot[len] != '-' && input_slot[len] != ' ')
+             {
+@@ -328,17 +330,25 @@ static signed char RemoveCharacters(char input_slot[])
+ static void WriteHeader(char **argument)
+ {
+     char buffer[MAX_BUFFER] = {0};
++    int n;
+     
+     /*		Writing Header Information
+     argument[1] = JOB ID , argument[2]= USERNAME,  argument[3] = TITLE		*/
+     hpwrite("\x1b%-12345X@PJL JOBNAME=", strlen("\x1b%-12345X@PJL JOBNAME="));
+-    snprintf(buffer, MAX_BUFFER-1, "hplip_%s_%s\x0a", argument[2], argument[1]);
++    
++    n = snprintf(buffer, sizeof(buffer), "hplip_%s_%s\x0a", argument[2], argument[1]);
++    if (n >= (int)sizeof(buffer))
++        fprintf(stderr, "HP PS filter func = WriteHeader : WARNING hplip_user_jobid truncated\n");
+     hpwrite(buffer, strlen(buffer));
+     memset(buffer, 0, sizeof(buffer));
+-    snprintf(buffer, MAX_BUFFER-1, "@PJL SET USERNAME=\"%s\"\x0a", argument[2]);
++    n = snprintf(buffer, sizeof(buffer), "@PJL SET USERNAME=\"%s\"\x0a", argument[2]);
++    if (n >= (int)sizeof(buffer))
++        fprintf(stderr, "HP PS filter func = WriteHeader : WARNING USERNAME truncated\n");
+     hpwrite(buffer, strlen(buffer));
+     memset(buffer, 0, sizeof(buffer));
+-    snprintf(buffer, MAX_BUFFER-1, "@PJL SET JOBNAME=\"%s\"\x0a", argument[3]);
++    n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBNAME=\"%s\"\x0a", argument[3]);
++    if (n >= (int)sizeof(buffer))
++        fprintf(stderr, "HP PS filter func = WriteHeader : WARNING JOBNAME truncated\n");
+     hpwrite(buffer, strlen(buffer));
+     fprintf(stderr, "HP PS filter func = WriteHeader           : WRITING PJL HEADER INFO\n");
+     return;
+@@ -400,7 +410,8 @@ static unsigned char WriteSecurePrinting(char is_secure_printing_old, int num_op
+          if((val = cupsGetOption("HPDigit", num_options, options)) != NULL || 
+            ((val = GetOptionValue("DefaultHPDigit")) != NULL ))
+          {
+-           strncpy(input_slot, val, strlen(val));
++           strncpy(input_slot, val, sizeof(input_slot) - 1);
++           input_slot[sizeof(input_slot) - 1] = '\0';
+            if((strstr(input_slot, "Custom.")) != NULL)
+            {
+               char *sec_pin_value = strtok(input_slot, "Custom.");
+@@ -427,7 +438,7 @@ static unsigned char WriteSecurePrinting(char is_secure_printing_old, int num_op
+ 
+        /* Sending Secure Printing PJL Command */
+        char sec_pin_command[MAX_BUFFER] = {0};
+-       sprintf(sec_pin_command, "%s%s%s", "@PJL SET HOLDKEY=", sec_pin, "\x0a");
++       snprintf(sec_pin_command, sizeof(sec_pin_command), "%s%s%s", "@PJL SET HOLDKEY=", sec_pin, "\x0a");
+        hpwrite("@PJL SET HOLD=ON\x0a", strlen("@PJL SET HOLD=ON\x0a"));
+        hpwrite("@PJL SET HOLDTYPE=PRIVATE\x0a", strlen("@PJL SET HOLDTYPE=PRIVATE\x0a"));
+        hpwrite(sec_pin_command, strlen(sec_pin_command));
+@@ -456,19 +467,21 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+        struct tm *tmp;
+ 
+ 
+-       sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct1=%s\"\x0a", argument[2]);
++       int n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct1=%s\"\x0a", argument[2]);
++       if (n >= (int)sizeof(buffer))
++           fprintf(stderr, "HP PS filter func = WriteJobAccounting : WARNING JobAcct1 truncated\n");
+        hpwrite(buffer, strlen(buffer));
+        memset(buffer, 0, sizeof(buffer));
+        gethostname(name, sizeof(name));
+        if((strlen(name)) < 1)
+        { 
+-         sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct2=%s\"\x0a", "unknown_system_name");
++         snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct2=%s\"\x0a", "unknown_system_name");
+          hpwrite(buffer, strlen(buffer));
+          memset(buffer, 0, sizeof(buffer));
+        }
+        else
+        {
+-         sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct2=%s\"\x0a", name);
++         snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct2=%s\"\x0a", name);
+          hpwrite(buffer, strlen(buffer));
+          memset(buffer, 0, sizeof(buffer));
+        }
+@@ -476,13 +489,13 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+        getdomainname(name,sizeof(name));
+        if(strstr(name, "none") != NULL)
+        { 
+-           sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct3=%s\"\x0a", "unknown_domain_name");
++           snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct3=%s\"\x0a", "unknown_domain_name");
+            hpwrite(buffer, strlen(buffer));
+            memset(buffer, 0, sizeof(buffer));
+        }
+        else
+        {
+-           sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct3=%s\"\x0a", name);
++           snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct3=%s\"\x0a", name);
+            hpwrite(buffer, strlen(buffer));
+            memset(buffer, 0, sizeof(buffer));
+        }
+@@ -499,15 +512,16 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+              return 0;
+           }
+ 
+-           sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct4=%s\"\x0a", outstr);
++           snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct4=%s\"\x0a", outstr);
+            hpwrite(buffer, strlen(buffer));
+            memset(buffer, 0, sizeof(buffer));
+            if((val = cupsGetOption("job-uuid", num_options, options)) != NULL)
+             {
+-                strncpy(input_slot, val, strlen(val));
++                strncpy(input_slot, val, sizeof(input_slot) - 1);
++                input_slot[sizeof(input_slot) - 1] = '\0';
+                 if(input_slot)
+                 {
+-                 sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct5=%s\"\x0a", input_slot);
++                 snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct5=%s\"\x0a", input_slot);
+                  hpwrite(buffer, strlen(buffer));
+                  memset(buffer, 0, sizeof(buffer));
+                  
+@@ -518,15 +532,15 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+               fprintf(stderr, "HP PS filter func = WriteJobAccounting : JOB ACCOUNTING INFO FAILED -3\n");
+               return 0;
+             }
+-            sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct6=%s\"\x0a", "HP Linux Printing");
++            snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct6=%s\"\x0a", "HP Linux Printing");
+             hpwrite(buffer, strlen(buffer));
+             memset(buffer, 0, sizeof(buffer));
+ 
+-            sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct7=%s\"\x0a", "HP Linux Printing");
++            snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct7=%s\"\x0a", "HP Linux Printing");
+             hpwrite(buffer, strlen(buffer));
+             memset(buffer, 0, sizeof(buffer));
+ 
+-            sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct8=%s\"\x0a", argument[2]);
++            snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct8=%s\"\x0a", argument[2]);
+             hpwrite(buffer, strlen(buffer));
+             memset(buffer, 0, sizeof(buffer));
+             fprintf(stderr, "HP PS filter func = WriteJobAccounting    : WRITING JOB ACCOUNTING INFO\n");
+@@ -612,7 +626,8 @@ static void  WriteECONOMODE2(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLECONOMODE2, num_options, options)) != NULL || 
+       ((val = GetOptionValue(DEFAULTHPPJLECONOMODE2)) != NULL ))
+   {
+-    strncpy(input_slot, val, strlen(val));
++    strncpy(input_slot, val, sizeof(input_slot) - 1);
++    input_slot[sizeof(input_slot) - 1] = '\0';
+     if(input_slot)
+     {
+        if((RemoveCharacters(input_slot)) == -1)
+@@ -658,7 +673,8 @@ static void  WriteHPPJLPRINTQUALITY(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLPRINTQUALITY, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLPRINTQUALITY)) != NULL ))
+   {
+-   strncpy(print_quality, val, strlen(val));
++   strncpy(print_quality, val, sizeof(print_quality) - 1);
++   print_quality[sizeof(print_quality) - 1] = '\0';
+    if(print_quality)
+    {
+     if((RemoveCharacters(print_quality)) == -1)
+@@ -724,7 +740,8 @@ static void  WriteHPPJLOUTPUTMODE(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLOUTPUTMODE, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLOUTPUTMODE)) != NULL ))
+   {
+-     strncpy(input_slot, val, strlen(val));
++     strncpy(input_slot, val, sizeof(input_slot) - 1);
++     input_slot[sizeof(input_slot) - 1] = '\0';
+      if(input_slot)
+      {
+        if((RemoveCharacters(input_slot)) == -1)
+@@ -765,7 +782,8 @@ static void  WriteHPPJLDRYTIME(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLDRYTIME, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLDRYTIME)) != NULL ))
+   {
+-     strncpy(input_slot, val, strlen(val));
++     strncpy(input_slot, val, sizeof(input_slot) - 1);
++     input_slot[sizeof(input_slot) - 1] = '\0';
+      if(input_slot)
+      {
+        if((RemoveCharacters(input_slot)) == -1)
+@@ -801,7 +819,8 @@ static void  WriteHPPJLSATURATION(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLSATURATION, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLSATURATION)) != NULL ))
+   {
+-      strncpy(input_slot, val, strlen(val));
++      strncpy(input_slot, val, sizeof(input_slot) - 1);
++      input_slot[sizeof(input_slot) - 1] = '\0';
+       if(input_slot)
+       {
+          if((RemoveCharacters(input_slot)) == -1)
+@@ -843,7 +862,8 @@ static void  WriteHPPJLINKBLEED(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLINKBLEED, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLINKBLEED)) != NULL ))
+   {
+-     strncpy(input_slot, val, strlen(val));
++     strncpy(input_slot, val, sizeof(input_slot) - 1);
++     input_slot[sizeof(input_slot) - 1] = '\0';
+      if(input_slot)
+      {
+        if((RemoveCharacters(input_slot)) == -1)
+@@ -911,7 +931,8 @@ static void  WriteHPPJLCOLORASGRAY(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLCOLORASGRAY, num_options, options)) != NULL || 
+     ((val = GetOptionValue(DEFAULTHPPJLCOLORASGRAY)) != NULL ))
+   {
+-     strncpy(input_slot, val, strlen(val));
++     strncpy(input_slot, val, sizeof(input_slot) - 1);
++     input_slot[sizeof(input_slot) - 1] = '\0';
+      if(input_slot)
+      {
+         if((RemoveCharacters(input_slot)) == -1)
+@@ -966,7 +987,8 @@ static void  WriteHPPJLTRUEBLACK(int num_options, cups_option_t *options)
+   if((val = cupsGetOption(HPPJLTRUEBLACK, num_options, options)) != NULL ||
+     ((val = GetOptionValue(DEFAULTHPPJLTRUEBLACK)) != NULL ))
+   {
+-      strncpy(input_slot, val, strlen(val));
++      strncpy(input_slot, val, sizeof(input_slot) - 1);
++      input_slot[sizeof(input_slot) - 1] = '\0';
+       if(input_slot)
+       {
+         if((RemoveCharacters(input_slot)) == -1)
+@@ -1110,7 +1132,8 @@ int main (int argc, char **argv)
+              order = 1;
+              if((subString = strstr(argv[5], "HPBookletPageSize")) != NULL)
+              {
+-                 strncpy(newline, subString,64);
++                 strncpy(newline, subString, sizeof(newline) - 1);
++                 newline[sizeof(newline) - 1] = '\0';
+                  subString = strtok(newline,"="); // find the first double quote
+                  subString = strtok(NULL," ");   // find the second double quote
+              }
+@@ -1222,7 +1245,7 @@ int main (int argc, char **argv)
+     		GetSecurePin(sec_pin, num_options, options);  
+ 		hpwrite (line, numBytes);
+ 
+-                sprintf(buffer, "[{\x0a%%BeginFeature: *PrivacyLevel PrivacyLevelPin\x0a/HPDict /ProcSet findresource /SetPrivacyLevel get /PrivacyLevelPin exch exec /HPDict /ProcSet findresource /SetPrivacyPIN get %s exch exec\x0a%%EndFeature\x0a} stopped cleartomark\x0a", sec_pin);
++                snprintf(buffer, sizeof(buffer), "[{\x0a%%BeginFeature: *PrivacyLevel PrivacyLevelPin\x0a/HPDict /ProcSet findresource /SetPrivacyLevel get /PrivacyLevelPin exch exec /HPDict /ProcSet findresource /SetPrivacyPIN get %s exch exec\x0a%%EndFeature\x0a} stopped cleartomark\x0a", sec_pin);
+                 hpwrite(buffer, strlen(buffer));
+                 memset(buffer, 0, sizeof(buffer));
+ 
+diff --git a/protocol/hp_ipp.c b/protocol/hp_ipp.c
+index 03f6cf2..f330675 100644
+--- a/protocol/hp_ipp.c
++++ b/protocol/hp_ipp.c
+@@ -28,6 +28,10 @@ Boston, MA 02110-1301, USA.
+ #include <sys/stat.h>
+ #include <fcntl.h>
+ #include <string.h>
++#include <limits.h>
++#include <ctype.h>
++#include <stdlib.h>
++#include <errno.h>
+ 
+ #include <sys/time.h>
+ #include <time.h>
+@@ -36,6 +40,9 @@ Boston, MA 02110-1301, USA.
+ #include "hp_ipp.h"
+ #include "hp_ipp_i.h"
+ #define O_BINARY 0
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
+ #define _STRINGIZE(x) #x
+ #define STRINGIZE(x) _STRINGIZE(x)
+ #define hplip_strlcpy(dst, src, size) \
+@@ -73,6 +80,57 @@ validate_name(const char *name) /* I - Name to check */
+     return 1; // TODO: Make it work with utf-8 encoding
+ }
+ 
++/*
++ * Validate and canonicalize user-provided fax document path before passing it to file APIs.
++ */
++static int validate_fax_filename(const char *input_path, char *canonical_path, size_t canonical_path_size)
++{
++    struct stat st;
++    size_t i;
++
++    if (input_path == NULL || canonical_path == NULL || canonical_path_size == 0)
++    {
++        return 0;
++    }
++
++    if (input_path[0] == '\0' || strlen(input_path) >= PATH_MAX)
++    {
++        return 0;
++    }
++
++    for (i = 0; input_path[i] != '\0'; i++)
++    {
++        if (iscntrl((unsigned char)input_path[i]))
++        {
++            return 0;
++        }
++    }
++
++    if (realpath(input_path, canonical_path) == NULL)
++    {
++        return 0;
++    }
++
++    canonical_path[canonical_path_size - 1] = '\0';
++
++    if (stat(canonical_path, &st) != 0)
++    {
++        return 0;
++    }
++
++    if (!S_ISREG(st.st_mode))
++    {
++        return 0;
++    }
++
++    if (access(canonical_path, R_OK) != 0)
++    {
++        return 0;
++    }
++
++    return 1;
++}
++
+ const char *getCupsErrorString(int status)
+ {
+     return ippErrorString(status);
+@@ -113,8 +171,8 @@ int addCupsPrinter(char *name, char *device_uri, char *location, char *ppd_file,
+         goto abort;
+     }
+ 
+-     if ( info == NULL )
+-        hplip_strlcpy( info, name, sizeof(info));
++    /* Fall back to name as printer description when caller supplies none. */
++    const char *printer_info = (info != NULL) ? info : name;
+ 
+     sprintf(printer_uri, "ipp://localhost/printers/%s", name);
+ 
+@@ -151,7 +209,7 @@ int addCupsPrinter(char *name, char *device_uri, char *location, char *ppd_file,
+                  device_uri);
+ 
+     ippAddString(request, IPP_TAG_PRINTER, IPP_TAG_TEXT, "printer-info", NULL,
+-                 info);
++                 printer_info);
+ 
+     ippAddString(request, IPP_TAG_PRINTER, IPP_TAG_TEXT, "printer-location", NULL,
+                  location);
+@@ -1235,8 +1293,10 @@ HPIPP_RESULT prepend_http_header(raw_ipp *raw_request, const char *resource)
+     char http_header[1024] = {0};
+     int http_header_size = 0;
+ 
+-    // Create transport header for the request
+-    http_header_size = sprintf(http_header, http_header_tamplate, resource, raw_request->data_length);
++    // Create transport header for the request; snprintf guards against overflow if resource is unexpectedly long.
++    http_header_size = snprintf(http_header, sizeof(http_header), http_header_tamplate, resource, raw_request->data_length);
++    if (http_header_size < 0 || (size_t)http_header_size >= sizeof(http_header))
++        return HPIPP_INVALID_LENGTH;
+ 
+ 
+     // Shift raw_request->data by http_header_size bytes and copy http_header in the beginning
+@@ -1257,8 +1317,10 @@ HPIPP_RESULT prepend_http_header_with_data(raw_ipp *raw_request, const char *res
+     char http_header[1024] = {0};
+     int http_header_size = 0;
+ 
+-    // Create transport header for the request
+-    http_header_size = sprintf(http_header, http_header_tamplate, resource, raw_request->data_length+fileSize);
++    // Create transport header for the request; snprintf guards against overflow if resource is unexpectedly long.
++    http_header_size = snprintf(http_header, sizeof(http_header), http_header_tamplate, resource, raw_request->data_length+fileSize);
++    if (http_header_size < 0 || (size_t)http_header_size >= sizeof(http_header))
++        return HPIPP_INVALID_LENGTH;
+ 
+     // Shift raw_request->data by http_header_size bytes and copy http_header in the beginning
+     if (raw_request->data_length + http_header_size >= MAX_IPP_DATA_LENGTH)
+@@ -1376,9 +1438,17 @@ HPIPP_RESULT sendFaxJob(const char *iDeviceUri, const char *iPrinterName, const
+     ipp_t *faxNumber = NULL;
+     char uri[HTTP_MAX_URI] = {0};
+     char ip[HPMUD_LINE_SIZE] = {0};
++    char safeFileName[PATH_MAX] = {0};
+     int aJobID = 0;   
+     char aFaxNumberUri[HTTP_MAX_URI] = {0};
+     int infile = 0;
++
++    if (!validate_fax_filename(iFileName, safeFileName, sizeof(safeFileName)))
++    {
++        BUG("Invalid fax filename: %s\n", (iFileName != NULL) ? iFileName : "(null)");
++        return HPIPP_ERROR;
++    }
++
+     request = ippNewRequest(IPP_OP_PRINT_JOB);
+     initializeIPPRequest(request);
+     if (request)
+@@ -1412,12 +1482,17 @@ HPIPP_RESULT sendFaxJob(const char *iDeviceUri, const char *iPrinterName, const
+         // Send request to the server based on connection
+         if (strcasestr(iDeviceUri, ":/usb") != NULL)
+         {       
+-            infile = open(iFileName, O_RDONLY | O_BINARY);
++            infile = open(safeFileName, O_RDONLY | O_BINARY);
++            if (infile < 0)
++            {
++                BUG("Unable to open fax file %s: %s\n", safeFileName, strerror(errno));
++                return HPIPP_ERROR;
++            }
+             response = usbDoFileRequest(request, infile,iDeviceUri, "/ipp/faxout");
+         }
+         else if (strcasestr(iDeviceUri, ":/net") != NULL)
+         {
+-            response = networkDoFileRequest(request, iDeviceUri, "/ipp/faxout", iFileName);
++            response = networkDoFileRequest(request, iDeviceUri, "/ipp/faxout", safeFileName);
+         }
+         else
+         {

@@ -1,0 +1,791 @@
+diff --git a/base/mdns.py b/base/mdns.py
+index 0cfd417..4f9a296 100644
+--- a/base/mdns.py
++++ b/base/mdns.py
+@@ -47,13 +47,19 @@ QCLASS_IN = 1
+ 
+ # Caller needs to ensure, data should be in string format.
+ def read_utf8(offset, data, l):
++    if offset + l > len(data):
++        raise ValueError("Truncated mDNS record (offset=%d len=%d bufsize=%d)" % (offset, l, len(data)))
+     return offset+l, data[offset:offset+l]
+ 
+ def read_data(offset, data, l):
++    if offset + l > len(data):
++        raise ValueError("Truncated mDNS record (offset=%d len=%d bufsize=%d)" % (offset, l, len(data)))
+     return offset+l, data[offset:offset+l]
+ 
+ def read_data_unpack(offset, data, fmt):
+     l = struct.calcsize(fmt)
++    if offset + l > len(data):
++        raise ValueError("Truncated mDNS record (offset=%d len=%d bufsize=%d)" % (offset, l, len(data)))
+     return offset+l, struct.unpack(fmt, to_bytes_latin(data[offset:offset+l]))
+ 
+ def read_name(offset, data):
+@@ -63,6 +69,10 @@ def read_name(offset, data):
+     first = off
+ 
+     while True:
++        if off >= len(data):
++            log.error("Truncated mDNS name at 0x%04x" % off)
++            break
++
+         l = ord(data[off:off+1])
+         off += 1
+ 
+@@ -76,6 +86,10 @@ def read_name(offset, data):
+             result = ''.join([result, utf8, '.'])
+ 
+         elif t == 0xC0:
++            if off >= len(data):
++                log.error("Truncated mDNS name pointer at 0x%04x" % off)
++                break
++
+             if next < 0:
+                 next = off + 1
+ 
+@@ -348,8 +362,11 @@ def detectNetworkDevices(ttl=4, timeout=10):
+         data, addr = s.recvfrom(16384)
+         data = to_string_latin(data)
+         if data:
+-            y, answers = updateReceivedData(data, answers)
+-            found_devices[y.get('ip')] = y
++            try:
++                y, answers = updateReceivedData(data, answers)
++                found_devices[y.get('ip')] = y
++            except Exception as e:
++                log.error("Malformed mDNS response from %s: %s" % (repr(addr), e))
+ 
+     log.debug("Found %d devices" % len(found_devices))
+     s.close()
+diff --git a/common/utils.c b/common/utils.c
+index 9043e3f..d542db9 100644
+--- a/common/utils.c
++++ b/common/utils.c
+@@ -247,14 +247,41 @@ void unload_library(void *pLibHandler)
+         BUG("Invalid Library handler pLibHandler = NULL.\n");
+ }
+ 
++int is_safe_path_component(const char *s)
++{
++    if (s == NULL || s[0] == '\0')
++        return 0;
++
++    return strchr(s, '/') == NULL;
++}
++
+ int createTempFile(char* szFileName, FILE** pFilePtr)
+ {
+     int iFD = -1;
+ 
++    if (pFilePtr != NULL)
++    {
++        *pFilePtr = NULL;
++    }
++
+     if (szFileName == NULL || szFileName[0] == '\0' || pFilePtr == NULL)
+     {
+         BUG("Invalid Filename/ pointer\n");
+-        return 0;
++        return -1;
++    }
++
++    /* Defense in depth: callers should already validate untrusted
++     * components with is_safe_path_component() before building this
++     * template; reject any residual directory traversal here too. */
++    {
++        const char *base = strrchr(szFileName, '/');
++        if (base != NULL &&
++            (strstr(base + 1, "..") != NULL || strchr(base + 1, '/') != NULL ||
++             strstr(szFileName, "/..") != NULL || strncmp(szFileName, "..", 2) == 0))
++        {
++            BUG("Rejected suspicious template: [%s]\n", szFileName);
++            return -1;
++        }
+     }
+ 
+     if (strstr(szFileName,"XXXXXX") == NULL)
+@@ -264,7 +291,7 @@ int createTempFile(char* szFileName, FILE** pFilePtr)
+     if(-1 == iFD)
+     {
+         BUG("Failed to create the temp file Name[%s] errno[%d : %s]\n",szFileName,errno,strerror(errno));
+-        return 0;
++        return -1;
+     }
+     else
+     {
+diff --git a/common/utils.h b/common/utils.h
+index 4c62ff7..af9ede9 100644
+--- a/common/utils.h
++++ b/common/utils.h
+@@ -205,6 +205,20 @@ extern "C" {
+     */
+ 
+     int createTempFile(char* szFileName, FILE** pFilePtr);
++
++    /*
++     * is_safe_path_component - reject CUPS-supplied strings (job-id,
++     * requesting-user-name) that could escape the intended directory when
++     * concatenated into a createTempFile() path template.
++     *
++     * inputs:
++     *  s - zero terminated string
++     *
++     * outputs:
++     *  return value - 1 if s is non-empty and contains no '/' character,
++     *                 0 otherwise (unsafe to use in a path template)
++     */
++    int is_safe_path_component(const char *s);
+     int getHPLogLevel();
+     unsigned char IsChromeOs(void);
+ 
+diff --git a/installer/pluginhandler.py b/installer/pluginhandler.py
+index 078d798..60050e3 100755
+--- a/installer/pluginhandler.py
++++ b/installer/pluginhandler.py
+@@ -20,6 +20,7 @@
+ #
+ 
+ import os
++import shlex
+ import shutil
+ import hashlib
+ 
+@@ -196,7 +197,7 @@ class PluginHandle(object):
+     def __getPluginInformation(self, callback=None):
+         status, url, check_sum = ERROR_NO_NETWORK, '',''
+ 
+-        if self.__plugin_conf_file.startswith('http://'):
++        if self.__plugin_conf_file.startswith('https://'):
+             if not utils.check_network_connection():
+                 log.error("Network connection not detected.")
+                 return ERROR_NO_NETWORK, '', 0
+@@ -210,7 +211,7 @@ class PluginHandle(object):
+                 else:
+                     wget = utils.which("wget", True)
+                     if wget:
+-                        status, output = utils.run("%s --tries=3 --timeout=60 --output-document=%s %s --cache=off" %(wget, local_conf, self.__plugin_conf_file))
++                        status, output = utils.run("%s --tries=3 --timeout=60 --output-document=%s %s --cache=off" %(wget, local_conf, shlex.quote(self.__plugin_conf_file)))
+                         if status:
+                             log.error("Plugin download failed with error code = %d" %status)
+                             return status, url, check_sum
+@@ -269,7 +270,7 @@ class PluginHandle(object):
+             self.__plugin_conf_file = "file://" + os.path.join(home, 'plugin.conf')
+ 
+         else:
+-            self.__plugin_conf_file = "http://hplip.sf.net/plugin.conf"
++            self.__plugin_conf_file = "https://hplip.sf.net/plugin.conf"
+ 
+ 
+ #################### Public functions ########################
+@@ -309,7 +310,7 @@ class PluginHandle(object):
+             else:
+                 wget = utils.which("wget", True)
+                 if wget:
+-                    cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,src)
++                    cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,shlex.quote(src))
+                     log.debug(cmd)
+                     status, output = utils.run(cmd)
+                     log.debug("wget returned: %d" % status)
+@@ -318,7 +319,7 @@ class PluginHandle(object):
+                 if status != 0 or os_utils.getFileSize(plugin_file) <= 0:
+                     src = os.path.join(PLUGIN_FALLBACK_LOCATION, self.__plugin_name)
+                     log.info("Plugin is not accessible. Trying to download it from fallback location: [%s]" % src)
+-                    cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,src)
++                    cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,shlex.quote(src))
+                     log.debug(cmd)
+                     status, output = utils.run(cmd)
+ 
+@@ -346,7 +347,7 @@ class PluginHandle(object):
+             if digsig_url.startswith('file://'):
+                 status, filename = utils.download_from_network(digsig_url, digsig_file, True)
+             else:
+-                cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,digsig_url)
++                cmd = "%s --cache=off -P %s %s" % (wget,self.__plugin_path,shlex.quote(digsig_url))
+                 log.debug(cmd)
+                 status, output = utils.run(cmd)
+         except IOError as e:
+diff --git a/io/hpmud/dot4.c b/io/hpmud/dot4.c
+index 43c078d..6ce3e41 100644
+--- a/io/hpmud/dot4.c
++++ b/io/hpmud/dot4.c
+@@ -82,7 +82,8 @@ static int Dot4ExecReverseCmd(mud_channel *pc, int fd, unsigned char *buf)
+          }
+ 
+          size = ntohs(pCmd->h.length) - sizeof(DOT4Header);
+-         if (size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
++         /* HPLIP-2026-009 follow-up: reject underflowed size before it reaches memcpy. */
++         if (size < 0 || size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+          {
+             BUG("invalid data packet size=%d\n", size);
+             return 0;
+@@ -190,7 +191,7 @@ int __attribute__ ((visibility ("hidden"))) Dot4ReverseCmd(mud_channel *pc, int
+    }
+ 
+    /* Determine packet size. */
+-   if ((pklen = ntohs(pPk->h.length)) > sizeof(buf))
++   if ((pklen = ntohs(pPk->h.length)) > sizeof(buf) || pklen < sizeof(DOT4Header))
+    {
+       BUG("invalid Dot4ReverseCmd packet size: size=%d\n", pklen);
+       stat = 1;
+@@ -250,7 +251,7 @@ static int Dot4ReverseReply(mud_channel *pc, int fd, unsigned char *buf, int buf
+ 
+       /* Determine packet size. */
+       pklen = ntohs(pPk->h.length);
+-      if (pklen <= 0 || pklen > bufsize)
++      if (pklen <= 0 || pklen > bufsize || pklen < (int)sizeof(DOT4Header))
+       {
+          BUG("invalid Dot4ReverseReply packet size: size=%d, buf=%d\n", pklen, bufsize);
+          stat = 1;
+@@ -505,7 +506,7 @@ int __attribute__ ((visibility ("hidden"))) Dot4ReverseData(mud_channel *pc, int
+       /* Determine data size. */
+       size = ntohs(pPk->length) - sizeof(DOT4Header);
+ 
+-      if (size > length)
++      if (size < 0 || size > length)
+       {
+          BUG("invalid Dot4ReverseData size: size=%d, buf=%d\n", size, length);
+          goto bugout;
+@@ -548,7 +549,7 @@ int __attribute__ ((visibility ("hidden"))) Dot4ReverseData(mud_channel *pc, int
+                goto bugout;
+             }
+ 
+-            if (size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
++            if (size < 0 || size > (HPMUD_BUFFER_SIZE - pc_chan->rcnt))
+             {
+                BUG("invalid data packet size=%d\n", size);
+                goto bugout;
+diff --git a/io/hpmud/jd.c b/io/hpmud/jd.c
+index 75461ff..c948cb5 100644
+--- a/io/hpmud/jd.c
++++ b/io/hpmud/jd.c
+@@ -32,6 +32,7 @@
+ 
+ #include <signal.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #include "hpmud.h"
+ #include "hpmudi.h"
+ 
+diff --git a/io/hpmud/musb.c b/io/hpmud/musb.c
+index 9cbf1a2..0a1b5bb 100644
+--- a/io/hpmud/musb.c
++++ b/io/hpmud/musb.c
+@@ -737,6 +737,18 @@ bugout:
+     if (confptr)
+         libusb_free_config_descriptor(confptr);
+ 
++    /* No matching device: musb_close() won't run for it, so release the context here. */
++    if (libusb_dev_list)
++    {
++        libusb_free_device_list(libusb_dev_list, 1);
++        libusb_dev_list = NULL;
++    }
++    if (libusb_ctx)
++    {
++        libusb_exit(libusb_ctx);
++        libusb_ctx = NULL;
++    }
++
+     return NULL;
+ }
+ 
+diff --git a/logcapture.py b/logcapture.py
+index 2b47f2f..f8ba7e0 100755
+--- a/logcapture.py
++++ b/logcapture.py
+@@ -30,6 +30,8 @@ import sys
+ import getopt
+ import glob
+ import datetime
++import re
++import shlex
+ 
+ from base.g import *
+ from base import utils,tui,module, os_utils
+@@ -233,6 +235,11 @@ if not USER_NAME:
+         log.error("Failed to get the user name. Try again by passing '--user' option")
+         sys.exit(1)
+ 
++# Matches Ubuntu/Debian adduser's NAME_REGEX/SYS_NAME_REGEX (incl. trailing '$' for Samba machine accounts).
++if not re.match(r'^[A-Za-z_][A-Za-z0-9_-]*\$?$', USER_NAME):
++    log.error("USER_NAME '%s' contains unsafe characters; aborting"%USER_NAME)
++    sys.exit(1)
++
+ if not os.path.exists(TMP_DIR):
+     TMP_DIR = "/tmp"
+ 
+@@ -327,7 +334,16 @@ else:
+         log.error("Failed to capture messages from journal")
+ 
+ for u in USERS:
+-    sts = os.system('cp -f %s/*.log  %s/%s 2>/devnull '%(USERS[u],LOG_FILES,u))
++    sts = os.system('cp -f %s/*.log  %s/%s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES),shlex.quote(u)))
++    if PRINT_DATA != False:
++        sts = os.system('cp -f %s/*.out  %s/%s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES_PRINT),shlex.quote(u)))
++        sts = os.system('cp -f %s/hp_*  %s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES_PRINT)))
++
++# copying the out, bmp etc files from CUPS TMP DIR folder
++if PRINT_DATA != False:
++    sts = os.system('cp -f %s/hp_%s_*  %s 2>/dev/null '%(shlex.quote(TMP_DIR), shlex.quote(USER_NAME), shlex.quote(LOG_FILES_PRINT)))
++    sts = os.system('cp -f %s/hpcups_%s_*  %s 2>/dev/null '%(shlex.quote(TMP_DIR), shlex.quote(USER_NAME), shlex.quote(LOG_FILES_PRINT)))
++
+ 
+ sts,out = utils.run('mv -f ./hp-check.log %s'%LOG_FILES)
+ if sts != 0:
+diff --git a/prnt/backend/hp.c b/prnt/backend/hp.c
+index 9aa0bf3..723f725 100644
+--- a/prnt/backend/hp.c
++++ b/prnt/backend/hp.c
+@@ -644,12 +644,18 @@ static FILE* create_out_file(char* job_id, char* user_name)
+     char    fname[256] = {0,};
+     FILE  *temp_fp = NULL;
+ 
++    if (!is_safe_path_component(job_id) || !is_safe_path_component(user_name))
++    {
++        BUG("ERROR: rejected unsafe job_id=[%s] user_name=[%s]\n", job_id, user_name);
++        return NULL;
++    }
++
+     snprintf(fname, sizeof(fname), "%s/hp_%s_out_%s_XXXXXX",CUPS_TMP_DIR, user_name, job_id);
+     createTempFile(fname, &temp_fp);
+ 
+     if (temp_fp)
+     {
+-        chmod(fname, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
++        fchmod(fileno(temp_fp), S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
+     }
+     else
+     {
+diff --git a/prnt/hpcups/HPCupsFilter.cpp b/prnt/hpcups/HPCupsFilter.cpp
+index fff466c..b037c2f 100644
+--- a/prnt/hpcups/HPCupsFilter.cpp
++++ b/prnt/hpcups/HPCupsFilter.cpp
+@@ -44,6 +44,7 @@
+ #include "utils.h"
+ 
+ #define HP_FILE_VERSION_STR    "03.09.08.0"
++#define MAX_SANE_RASTER_WIDTH  100000u  // sanity cap on raster width (pixels), CWE-122
+ 
+ static HPCupsFilter    filter;
+ 
+@@ -477,6 +478,11 @@ DRIVER_ERROR HPCupsFilter::startPage (cups_page_header2_t *cups_header)
+     uname(&uts_name);
+     strncpy(m_JA.job_title, m_argv[3], sizeof(m_JA.job_title)-1);
+     strncpy(m_JA.user_name, m_argv[2], sizeof(m_JA.user_name)-1);
++    if (!is_safe_path_component(m_JA.user_name))
++    {
++        dbglog("ERROR: rejected unsafe user_name from argv[2]: [%s]\n", m_JA.user_name);
++        strncpy(m_JA.user_name, "unknown", sizeof(m_JA.user_name)-1);
++    }
+     strncpy(m_JA.host_name, uts_name.nodename, sizeof(m_JA.host_name)-1);
+     strncpy(m_JA.os_name, uts_name.sysname, sizeof(m_JA.os_name)-1);
+     getdomainname(m_JA.domain_name, sizeof(m_JA.domain_name) - 1);
+@@ -585,6 +591,11 @@ int HPCupsFilter::StartPrintJob(int  argc, char *argv[])
+     m_iLogLevel = getHPLogLevel();
+     m_JA.job_id = atoi(argv[1]);
+     strncpy(m_JA.user_name,argv[2],sizeof(m_JA.user_name)-1);
++    if (!is_safe_path_component(m_JA.user_name))
++    {
++        dbglog("ERROR: rejected unsafe user_name from argv[2]: [%s]\n", m_JA.user_name);
++        strncpy(m_JA.user_name, "unknown", sizeof(m_JA.user_name)-1);
++    }
+ 
+     m_ppd = ppdOpenFile(getenv("PPD"));
+     if (m_ppd == NULL) {
+@@ -747,17 +758,23 @@ int HPCupsFilter::processRasterData(cups_raster_t *cups_raster)
+             }
+ 
+             if (cups_header.cupsColorSpace == CUPS_CSPACE_RGBW) {
+-                rgbRaster = new BYTE[cups_header.cupsWidth * 3];
++                // Reject crafted widths before sizing allocations (CWE-122 / CWE-190)
++                if (cups_header.cupsWidth == 0 || cups_header.cupsWidth > MAX_SANE_RASTER_WIDTH) {
++                    dbglog("DEBUG: rejecting job, invalid cupsWidth=%u\n", cups_header.cupsWidth);
++                    return JOB_CANCELED;
++                }
++                size_t width = (size_t) cups_header.cupsWidth;
++                rgbRaster = new BYTE[width * 3];
+                 if (rgbRaster == NULL) {
+                     return ALLOCMEM_ERROR;
+                 }
+-                kRaster = new BYTE[cups_header.cupsWidth];
++                kRaster = new BYTE[width];
+                 if (kRaster == NULL) {
+                     delete [] rgbRaster;
+                     return ALLOCMEM_ERROR;
+                 }
+-                memset (kRaster, 0, cups_header.cupsWidth);
+-                memset (rgbRaster, 0xFF, cups_header.cupsWidth * 3);
++                memset (kRaster, 0, width);
++                memset (rgbRaster, 0xFF, width * 3);
+             }
+         } // end of if(current_page_number == 1)
+ 
+@@ -796,7 +813,7 @@ int HPCupsFilter::processRasterData(cups_raster_t *cups_raster)
+                 createTempFile(szFileName, &cfp);
+                 if (cfp)
+                 {
+-                    chmod (szFileName, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
++                    fchmod (fileno(cfp), S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
+                 }
+             }
+ 
+@@ -807,7 +824,7 @@ int HPCupsFilter::processRasterData(cups_raster_t *cups_raster)
+                 createTempFile(szFileName, &kfp);
+                 if (kfp)
+                 {
+-                    chmod (szFileName, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
++                    fchmod (fileno(kfp), S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
+                 }
+             }
+ 
+diff --git a/prnt/hpcups/LJZjStream.cpp b/prnt/hpcups/LJZjStream.cpp
+index 45a0c7a..ad78594 100644
+--- a/prnt/hpcups/LJZjStream.cpp
++++ b/prnt/hpcups/LJZjStream.cpp
+@@ -678,8 +678,9 @@ DRIVER_ERROR LJZjStream::preProcessRasterData(cups_raster_t **ppcups_raster, cup
+ 	BYTE* pPageDataBuffer = NULL;
+ 	char hpEvenPagesFile[MAX_FILE_PATH_LEN]={0,};
+ 	char hpOddPagesFile[MAX_FILE_PATH_LEN]={0,};
+-	snprintf(hpEvenPagesFile, sizeof(hpEvenPagesFile), "%s/hp_%s_cups_EvenPagesXXXXXX",CUPS_TMP_DIR, m_pJA->user_name);
+-	snprintf(hpOddPagesFile, sizeof(hpOddPagesFile), "%s/hp_%s_cups_OddPagesXXXXXX", CUPS_TMP_DIR, m_pJA->user_name);
++	const char *safe_user_name = is_safe_path_component(m_pJA->user_name) ? m_pJA->user_name : "unknown";
++	snprintf(hpEvenPagesFile, sizeof(hpEvenPagesFile), "%s/hp_%s_cups_EvenPagesXXXXXX",CUPS_TMP_DIR, safe_user_name);
++	snprintf(hpOddPagesFile, sizeof(hpOddPagesFile), "%s/hp_%s_cups_OddPagesXXXXXX", CUPS_TMP_DIR, safe_user_name);
+ 	
+ 	if (1 != m_pJA->pre_process_raster || !firstpage_cups_header->Duplex){		                                  
+ 		return  NO_ERROR;                                  
+diff --git a/prnt/hpcups/SystemServices.cpp b/prnt/hpcups/SystemServices.cpp
+index 318e539..1063a15 100644
+--- a/prnt/hpcups/SystemServices.cpp
++++ b/prnt/hpcups/SystemServices.cpp
+@@ -38,11 +38,12 @@ SystemServices::SystemServices(int iLogLevel, int job_id, char* user_name) : m_i
+     if (iLogLevel & SAVE_OUT_FILE)
+     {
+         char    fname[MAX_FILE_PATH_LEN];
+-        snprintf(fname, sizeof(fname), "%s/hpcups_%s_out_job%d_XXXXXX",CUPS_TMP_DIR, user_name, job_id);
++        const char *safe_user_name = is_safe_path_component(user_name) ? user_name : "unknown";
++        snprintf(fname, sizeof(fname), "%s/hpcups_%s_out_job%d_XXXXXX",CUPS_TMP_DIR, safe_user_name, job_id);
+         createTempFile(fname, &m_fp);
+         if (m_fp)
+         {
+-            chmod(fname, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
++            fchmod(fileno(m_fp), S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
+         }
+     }
+ }
+diff --git a/prnt/hpps/hppsfilter.c b/prnt/hpps/hppsfilter.c
+index 23e931e..f04e99b 100644
+--- a/prnt/hpps/hppsfilter.c
++++ b/prnt/hpps/hppsfilter.c
+@@ -75,6 +75,16 @@ static void get_LogLevel ()
+ }
+ 
+ 
++/* reject job-id values that could escape DBG_TMP_FOLDER when concatenated
++ * into the open_dbg_outfile() path template. */
++static int is_safe_path_component(const char *s)
++{
++    if (s == NULL || s[0] == '\0')
++        return 0;
++
++    return strchr(s, '/') == NULL;
++}
++
+ /* create ps file for debugging purpose using job id */
+ static void open_dbg_outfile(char* szjob_id)
+ {
+@@ -82,9 +92,18 @@ static void open_dbg_outfile(char* szjob_id)
+     if (g_savepsfile & SAVE_PS_FILE)
+     {
+         char    sfile_name[FILE_NAME_SIZE] = {0};
++
++        if (!is_safe_path_component(szjob_id))
++        {
++            fprintf(stderr, "WARNING: hpps rejected unsafe job-id for PRN log file: [%s]\n",
++                    szjob_id ? szjob_id : "(null)");
++            return;
++        }
++
+         sprintf(sfile_name, "%s/%s_%s.out", DBG_TMP_FOLDER,DBG_PSFILE, szjob_id);
+         g_fp_outdbgps= fopen(sfile_name, "w");
+-        chmod(sfile_name, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
++        if (g_fp_outdbgps != NULL)
++            fchmod(fileno(g_fp_outdbgps), S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+     }
+ }
+ 
+@@ -180,17 +199,11 @@ static int Dump_tempbookletfile (void *pBuffer, size_t size)
+  *      @return update ppd_values array values as 1 if attribute found in ppd and -1 if attribute not found in ppd
+ 
+ */
+-char finalstr[32]={0};
+-
+ static char * GetPPDValues()
+ {
+   static char ppd_values[15] = {0},
+                 *bytes         = NULL;
+     unsigned int count         = 0;
+-    char *newstring = NULL;
+-    char *tkstr=NULL;
+-    int  len = 9;
+-    int  i=0;
+ 
+     
+     /* Getting the PPD file                  */
+@@ -263,17 +276,9 @@ static char * GetPPDValues()
+           /* Checking AlternativeLetterheadMode in PPD */
+           if((strstr(bytes, "AlternativeLetterheadMode")) != NULL)
+             ppd_values[13] = 1;
+-          if((newstring = strstr(bytes, "DefaultHPUserAccessCode: Custom.")) != NULL){
+-            tkstr=strtok(newstring,"*");
+-            newstring=strstr(tkstr,".");
+-            for(i=0;i<strlen(newstring);i++){
+-               if(newstring[i]=='\n')
+-                  break;
+-            }
+-            strncpy(finalstr, &newstring[1], sizeof(finalstr) - 1);
+-            finalstr[sizeof(finalstr) - 1] = '\0';
++          /* Checking HPUserAccessCode (embedded job accounting) in PPD */
++          if((strstr(bytes, "HPUserAccessCode")) != NULL)
+             ppd_values[12] = 1;
+-          }
+           ppd_values[14] = '\0';
+           free(bytes);
+           /* Closing the PPD file                */
+@@ -322,6 +327,45 @@ static signed char RemoveCharacters(char input_slot[])
+ }
+ 
+ 
++/* Escapes '"'/'\' and strips CR/LF/ESC/control chars so untrusted text cannot break out
++   of a PJL quoted string literal or inject a new PJL line/language-switch sequence. */
++static void EscapePjlString(const char *input, char *output, size_t output_size)
++{
++    size_t i = 0, o = 0;
++
++    if (output_size == 0)
++        return;
++
++    if (input == NULL)
++    {
++        output[0] = '\0';
++        return;
++    }
++
++    while (input[i] != '\0' && o < output_size - 1)
++    {
++        unsigned char c = (unsigned char)input[i];
++
++        /* Drop control characters (CR, LF, ESC, etc.) entirely - PJL has no escape
++           convention for them, so stripping is the only safe option. */
++        if (c < 0x20 || c == 0x7f)
++        {
++            i++;
++            continue;
++        }
++
++        if (c == '"' || c == '\\')
++        {
++            if (o >= output_size - 2)
++                break;
++            output[o++] = '\\';
++        }
++        output[o++] = (char)c;
++        i++;
++    }
++    output[o] = '\0';
++}
++
+ /*
+ 	This function would write PLJheader
+  *      char **argument = argv
+@@ -330,23 +374,30 @@ static signed char RemoveCharacters(char input_slot[])
+ static void WriteHeader(char **argument)
+ {
+     char buffer[MAX_BUFFER] = {0};
++    char safe_username[MAX_BUFFER] = {0};
++    char safe_title[MAX_BUFFER] = {0};
++    char safe_jobid[MAX_BUFFER] = {0};
+     int n;
+     
+     /*		Writing Header Information
+     argument[1] = JOB ID , argument[2]= USERNAME,  argument[3] = TITLE		*/
++    EscapePjlString(argument[1], safe_jobid, sizeof(safe_jobid));
++    EscapePjlString(argument[2], safe_username, sizeof(safe_username));
++    EscapePjlString(argument[3], safe_title, sizeof(safe_title));
++
+     hpwrite("\x1b%-12345X@PJL JOBNAME=", strlen("\x1b%-12345X@PJL JOBNAME="));
+     
+-    n = snprintf(buffer, sizeof(buffer), "hplip_%s_%s\x0a", argument[2], argument[1]);
++    n = snprintf(buffer, sizeof(buffer), "hplip_%s_%s\x0a", safe_username, safe_jobid);
+     if (n >= (int)sizeof(buffer))
+         fprintf(stderr, "HP PS filter func = WriteHeader : WARNING hplip_user_jobid truncated\n");
+     hpwrite(buffer, strlen(buffer));
+     memset(buffer, 0, sizeof(buffer));
+-    n = snprintf(buffer, sizeof(buffer), "@PJL SET USERNAME=\"%s\"\x0a", argument[2]);
++    n = snprintf(buffer, sizeof(buffer), "@PJL SET USERNAME=\"%s\"\x0a", safe_username);
+     if (n >= (int)sizeof(buffer))
+         fprintf(stderr, "HP PS filter func = WriteHeader : WARNING USERNAME truncated\n");
+     hpwrite(buffer, strlen(buffer));
+     memset(buffer, 0, sizeof(buffer));
+-    n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBNAME=\"%s\"\x0a", argument[3]);
++    n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBNAME=\"%s\"\x0a", safe_title);
+     if (n >= (int)sizeof(buffer))
+         fprintf(stderr, "HP PS filter func = WriteHeader : WARNING JOBNAME truncated\n");
+     hpwrite(buffer, strlen(buffer));
+@@ -461,13 +512,15 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+        char buffer[MAX_BUFFER]     = {0},
+             name[100]              = {0},
+             outstr[200]            = {0},
+-            input_slot[MAX_BUFFER] = {0};
++            input_slot[MAX_BUFFER] = {0},
++            safe_username[MAX_BUFFER] = {0};
+        const char *val             = NULL;
+        time_t t;
+        struct tm *tmp;
+ 
+ 
+-       int n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct1=%s\"\x0a", argument[2]);
++       EscapePjlString(argument[2], safe_username, sizeof(safe_username));
++       int n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct1=%s\"\x0a", safe_username);
+        if (n >= (int)sizeof(buffer))
+            fprintf(stderr, "HP PS filter func = WriteJobAccounting : WARNING JobAcct1 truncated\n");
+        hpwrite(buffer, strlen(buffer));
+@@ -540,7 +593,7 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+             hpwrite(buffer, strlen(buffer));
+             memset(buffer, 0, sizeof(buffer));
+ 
+-            snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct8=%s\"\x0a", argument[2]);
++            snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct8=%s\"\x0a", safe_username);
+             hpwrite(buffer, strlen(buffer));
+             memset(buffer, 0, sizeof(buffer));
+             fprintf(stderr, "HP PS filter func = WriteJobAccounting    : WRITING JOB ACCOUNTING INFO\n");
+@@ -1008,6 +1061,48 @@ static void  WriteHPPJLTRUEBLACK(int num_options, cups_option_t *options)
+   return;
+ }
+ 
++/*
++	This function writes embedded job accounting (JobAcct17) using the
++ *      job's resolved HPUserAccessCode value, falling back to the PPD default.
++ *      int num_options = No. of options, cups_option_t *options= options
++
++*/
++static void WriteJobAcct17EmbeddedAccounting(int num_options, cups_option_t *options)
++{
++  char input_slot[MAX_BUFFER] = {0};
++  const char *val             = NULL;
++  const char *code            = NULL;
++
++  if((val = cupsGetOption("HPUserAccessCode", num_options, options)) == NULL)
++    val = GetOptionValue("DefaultHPUserAccessCode");
++
++  if(val == NULL)
++  {
++    fprintf(stderr, "HP PS filter func = WriteJobAcct17EmbeddedAccounting : NO HPUserAccessCode VALUE\n");
++    return;
++  }
++
++  strncpy(input_slot, val, sizeof(input_slot) - 1);
++  code = strstr(input_slot, "Custom.");
++  code = code ? code + strlen("Custom.") : input_slot;
++
++  if(strlen(code) == 0 || strcmp(code, "None") == 0)
++  {
++    fprintf(stderr, "HP PS filter func = WriteJobAcct17EmbeddedAccounting : NO ACCESS CODE SET\n");
++    return;
++  }
++
++  char buffer[MAX_BUFFER] = {0};
++  char safe_code[MAX_BUFFER] = {0};
++  EscapePjlString(code, safe_code, sizeof(safe_code));
++  int n = snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct17=%s\"\x0a", safe_code);
++  if (n >= (int)sizeof(buffer))
++      fprintf(stderr, "HP PS filter func = WriteJobAcct17EmbeddedAccounting : WARNING JobAcct17 truncated\n");
++  hpwrite(buffer, strlen(buffer));
++  fprintf(stderr, "HP PS filter func = WriteJobAcct17EmbeddedAccounting : WRITING EMBEDDED ACCOUNTING INFO\n");
++  return;
++}
++
+ /*
+ 	This function writes AlternativeLetterheadMode information
+  *      int num_options = No. of options, cups_option_t *options= options
+@@ -1150,13 +1245,8 @@ int main (int argc, char **argv)
+ 
+          if(ppd_values[1] == 1)
+              WriteJobAccounting(argv, num_options, options);
+-         if( ( (strstr(argv[5], "HPUserAccessCode=Custom"))!=NULL) && (ppd_values[12] == 1))
+-         {   
+-             sprintf(buffer, "@PJL SET JOBATTR=\"JobAcct17=%s\"\x0a", finalstr);
+-             hpwrite(buffer, strlen(buffer));
+-             memset(buffer, 0, sizeof(buffer));
+-
+-         }
++         if(ppd_values[12] == 1)
++             WriteJobAcct17EmbeddedAccounting(num_options, options);
+          if(ppd_values[2] == 1)
+              WriteBornOnDate();
+          if(ppd_values[3] == 1)
+diff --git a/prnt/hpps/psutil.c b/prnt/hpps/psutil.c
+index 7282dc2..7895f24 100644
+--- a/prnt/hpps/psutil.c
++++ b/prnt/hpps/psutil.c
+@@ -225,7 +225,9 @@ void seekpage(int p)
+ 	       break;
+ 	    }
+       } else
+-	 for (end = start; !isspace(*end); end++);
++	 for (end = start; !isspace(*end); end++)
++	    if (*end == '\0')
++	       message(FATAL, "Bad page label while seeking page %d\n", p);
+       strncpy(pagelabel, start, end-start);
+       pagelabel[end-start] = '\0';
+       pageno = atoi(end);
+diff --git a/protocol/hp_ipp.c b/protocol/hp_ipp.c
+index f330675..455b788 100644
+--- a/protocol/hp_ipp.c
++++ b/protocol/hp_ipp.c
+@@ -777,6 +777,8 @@ ipp_t *networkDoRequestFax(ipp_t *request, char *device_uri)
+     }
+ 
+ abort:
++    if (http != NULL)
++        httpClose(http);
+ 
+     return response;
+ }
+@@ -972,6 +974,8 @@ ipp_t *networkDoRequest(ipp_t *request, char *device_uri, const char *resource)
+     }
+ 
+ abort:
++    if (http != NULL)
++        httpClose(http);
+ 
+     return response;
+ }
+@@ -1501,7 +1505,11 @@ HPIPP_RESULT sendFaxJob(const char *iDeviceUri, const char *iPrinterName, const
+ 
+         if (response != NULL)
+         {
+-            aJobID = ippGetInteger(ippFindAttribute(response, "job-id", IPP_TAG_INTEGER), 0);
++            ipp_attribute_t *job_id_attr = ippFindAttribute(response, "job-id", IPP_TAG_INTEGER);
++            ipp_status_t status = ippGetStatusCode(response);
++            aJobID = job_id_attr ? ippGetInteger(job_id_attr, 0) : 0;
++            if (status >= IPP_STATUS_REDIRECTION_OTHER_SITE)
++                aJobID = 0;
+             ippDelete(response);
+         }
+     }
+@@ -1645,11 +1653,13 @@ ipp_t *networkDoFileRequest(ipp_t *request, char *device_uri, const char *resour
+ 
+     if (request == NULL)
+     {
++        httpClose(http);
+         return NULL;
+     }
+     // Send the request and get a response.
+     if ((response = cupsDoFileRequest(http, request, resource, iFilename)) == NULL)
+     {
++        httpClose(http);
+         return response;
+     }
+     httpClose(http);
