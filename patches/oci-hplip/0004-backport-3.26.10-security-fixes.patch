@@ -291,7 +291,7 @@ index 9cbf1a2..0a1b5bb 100644
  }
  
 diff --git a/logcapture.py b/logcapture.py
-index 2b47f2f..f8ba7e0 100755
+index 2b47f2f..cd1186c 100755
 --- a/logcapture.py
 +++ b/logcapture.py
 @@ -30,6 +30,8 @@ import sys
@@ -315,21 +315,12 @@ index 2b47f2f..f8ba7e0 100755
  if not os.path.exists(TMP_DIR):
      TMP_DIR = "/tmp"
  
-@@ -327,7 +334,16 @@ else:
+@@ -327,7 +334,7 @@ else:
          log.error("Failed to capture messages from journal")
  
  for u in USERS:
 -    sts = os.system('cp -f %s/*.log  %s/%s 2>/devnull '%(USERS[u],LOG_FILES,u))
 +    sts = os.system('cp -f %s/*.log  %s/%s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES),shlex.quote(u)))
-+    if PRINT_DATA != False:
-+        sts = os.system('cp -f %s/*.out  %s/%s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES_PRINT),shlex.quote(u)))
-+        sts = os.system('cp -f %s/hp_*  %s 2>/dev/null '%(shlex.quote(USERS[u]),shlex.quote(LOG_FILES_PRINT)))
-+
-+# copying the out, bmp etc files from CUPS TMP DIR folder
-+if PRINT_DATA != False:
-+    sts = os.system('cp -f %s/hp_%s_*  %s 2>/dev/null '%(shlex.quote(TMP_DIR), shlex.quote(USER_NAME), shlex.quote(LOG_FILES_PRINT)))
-+    sts = os.system('cp -f %s/hpcups_%s_*  %s 2>/dev/null '%(shlex.quote(TMP_DIR), shlex.quote(USER_NAME), shlex.quote(LOG_FILES_PRINT)))
-+
  
  sts,out = utils.run('mv -f ./hp-check.log %s'%LOG_FILES)
  if sts != 0:
@@ -475,7 +466,7 @@ index 318e539..1063a15 100644
      }
  }
 diff --git a/prnt/hpps/hppsfilter.c b/prnt/hpps/hppsfilter.c
-index 23e931e..f04e99b 100644
+index 23e931e..2175d78 100644
 --- a/prnt/hpps/hppsfilter.c
 +++ b/prnt/hpps/hppsfilter.c
 @@ -75,6 +75,16 @@ static void get_LogLevel ()
@@ -651,7 +642,17 @@ index 23e931e..f04e99b 100644
         if (n >= (int)sizeof(buffer))
             fprintf(stderr, "HP PS filter func = WriteJobAccounting : WARNING JobAcct1 truncated\n");
         hpwrite(buffer, strlen(buffer));
-@@ -540,7 +593,7 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+@@ -517,8 +570,7 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
+            memset(buffer, 0, sizeof(buffer));
+            if((val = cupsGetOption("job-uuid", num_options, options)) != NULL)
+             {
+-                strncpy(input_slot, val, sizeof(input_slot) - 1);
+-                input_slot[sizeof(input_slot) - 1] = '\0';
++                EscapePjlString(val, input_slot, sizeof(input_slot));
+                 if(input_slot)
+                 {
+                  snprintf(buffer, sizeof(buffer), "@PJL SET JOBATTR=\"JobAcct5=%s\"\x0a", input_slot);
+@@ -540,7 +592,7 @@ static unsigned char WriteJobAccounting(char **argument, int num_options, cups_o
              hpwrite(buffer, strlen(buffer));
              memset(buffer, 0, sizeof(buffer));
  
@@ -660,7 +661,7 @@ index 23e931e..f04e99b 100644
              hpwrite(buffer, strlen(buffer));
              memset(buffer, 0, sizeof(buffer));
              fprintf(stderr, "HP PS filter func = WriteJobAccounting    : WRITING JOB ACCOUNTING INFO\n");
-@@ -1008,6 +1061,48 @@ static void  WriteHPPJLTRUEBLACK(int num_options, cups_option_t *options)
+@@ -1008,6 +1060,48 @@ static void  WriteHPPJLTRUEBLACK(int num_options, cups_option_t *options)
    return;
  }
  
@@ -709,7 +710,7 @@ index 23e931e..f04e99b 100644
  /*
  	This function writes AlternativeLetterheadMode information
   *      int num_options = No. of options, cups_option_t *options= options
-@@ -1150,13 +1245,8 @@ int main (int argc, char **argv)
+@@ -1150,13 +1244,8 @@ int main (int argc, char **argv)
  
           if(ppd_values[1] == 1)
               WriteJobAccounting(argv, num_options, options);
