@@ -58,6 +58,7 @@ check-entrypoint:
     python3 tests/test_entrypoint_common.py
     python3 tests/test_makefile_testpage.py
     python3 tests/test_bst_cache_prune.py
+    python3 tests/test_hpcups_colour_buffers.py
     python3 tests/test-plugin-page.py
     python3 tests/test_validate_wiring.py
     bash tests/runtime-parent.sh

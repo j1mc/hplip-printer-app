@@ -12,6 +12,9 @@ sources:
     # 0005 is a local fix; drop it only once upstream sizes the colour buffers per page.
     # 0006 is a local fix; drop it once the pinned Debian source handles HBPL1
     # margin rounding and validates the printable width against each raster row.
+    # 0007 is a local fix; drop it once upstream sizes the RGBW colour buffers
+    # for both each page's width and page 1's printable_width, validates page
+    # widths for every colour space, and clears the row buffer per page.
     # source-tag: debian/3.26.4+dfsg0-3
     ref: debian/3.26.4+dfsg0-3-0-gf27f786d5f1060cce7c92e42488bd5e5d00ba135
   - kind: patch_queue
